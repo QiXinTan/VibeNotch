@@ -13,6 +13,7 @@ class NotchWindowController: NSWindowController {
     let viewModel: NotchViewModel
     private let screen: NSScreen
     private var cancellables = Set<AnyCancellable>()
+    private var orderOutWork: DispatchWorkItem?
 
     init(screen: NSScreen, animateOnLaunch: Bool = true) {
         self.screen = screen
@@ -61,24 +62,41 @@ class NotchWindowController: NSWindowController {
 
         notchWindow.setFrame(windowFrame, display: true)
 
-        // Dynamically toggle mouse event handling based on notch state:
-        // - Closed: ignoresMouseEvents = true (clicks pass through to menu bar/apps)
-        // - Opened: ignoresMouseEvents = false (buttons inside panel work)
+        // Dynamically toggle mouse events & backing GPU surface based on notch state:
+        // - Opened: order front immediately and accept mouse/key events
+        // - Closed (on notched displays): orderOut after close animation finishes to free Retina IOSurface VRAM!
         viewModel.$status
             .receive(on: DispatchQueue.main)
-            .sink { [weak notchWindow, weak viewModel] status in
+            .sink { [weak self, weak notchWindow, weak viewModel] status in
+                guard let self else { return }
+                self.orderOutWork?.cancel()
+                self.orderOutWork = nil
+
                 switch status {
                 case .opened:
-                    // Accept mouse events when opened so buttons work
+                    notchWindow?.orderFrontRegardless()
                     notchWindow?.ignoresMouseEvents = false
-                    // Don't steal focus when opened by notification (task finished)
-                    if viewModel?.openReason != .notification {
+                    if viewModel?.openReason == .click {
+                        NSApp.activate(ignoringOtherApps: true)
+                        notchWindow?.makeKeyAndOrderFront(nil)
+                    } else if viewModel?.openReason != .notification {
                         NSApp.activate(ignoringOtherApps: false)
                         notchWindow?.makeKey()
                     }
-                case .closed, .popping:
-                    // Ignore mouse events when closed so clicks pass through
+                case .popping:
+                    notchWindow?.orderFrontRegardless()
                     notchWindow?.ignoresMouseEvents = true
+                case .closed:
+                    notchWindow?.ignoresMouseEvents = true
+                    if viewModel?.hasPhysicalNotch == true {
+                        let work = DispatchWorkItem { [weak notchWindow, weak viewModel] in
+                            if viewModel?.status == .closed {
+                                notchWindow?.orderOut(nil)
+                            }
+                        }
+                        self.orderOutWork = work
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.36, execute: work)
+                    }
                 }
             }
             .store(in: &cancellables)

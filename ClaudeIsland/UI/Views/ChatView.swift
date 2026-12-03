@@ -67,8 +67,49 @@ struct ChatView: View {
                     messageList
                 }
 
-                // Approval bar, interactive prompt, or Input bar
-                if let tool = approvalTool {
+                // Approval bar, interactive prompt, external harness action bar, or Input bar
+                if session.harness != .claudeCode {
+                    HStack(spacing: 8) {
+                        Button {
+                            MultiHarnessMonitor.shared.focusApp(for: session)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.up.forward.app")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("切换到 \(session.harness.displayName)")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(session.harness.accentColor)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            TodoStore.shared.promoteFromSession(session)
+                            viewModel.showTodos()
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "checklist")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("转入我的待办")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.12))
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                } else if let tool = approvalTool {
                     if tool == "AskUserQuestion" {
                         // Interactive tools - show prompt to answer in terminal
                         interactivePromptBar
@@ -95,6 +136,15 @@ struct ChatView: View {
             // Skip if already loaded (prevents redundant work on view recreation)
             guard !hasLoadedOnce else { return }
             hasLoadedOnce = true
+
+            if session.harness != .claudeCode {
+                await ChatHistoryManager.shared.loadExternalHistory(for: session)
+                history = ChatHistoryManager.shared.history(for: sessionId)
+                withAnimation(.easeOut(duration: 0.2)) {
+                    isLoading = false
+                }
+                return
+            }
 
             // Check if already loaded (from previous visit)
             if ChatHistoryManager.shared.isLoaded(sessionId: sessionId) {

@@ -25,12 +25,14 @@ enum NotchOpenReason {
 
 enum NotchContentType: Equatable {
     case instances
+    case todos
     case menu
     case chat(SessionState)
 
     var id: String {
         switch self {
         case .instances: return "instances"
+        case .todos: return "todos"
         case .menu: return "menu"
         case .chat(let session): return "chat-\(session.sessionId)"
         }
@@ -43,7 +45,7 @@ class NotchViewModel: ObservableObject {
 
     @Published var status: NotchStatus = .closed
     @Published var openReason: NotchOpenReason = .unknown
-    @Published var contentType: NotchContentType = .instances
+    @Published var contentType: NotchContentType = .todos
     @Published var isHovering: Bool = false
 
     // MARK: - Dependencies
@@ -84,8 +86,13 @@ class NotchViewModel: ObservableObject {
             )
         case .instances:
             return CGSize(
-                width: min(screenRect.width * 0.4, 480),
-                height: 320
+                width: min(screenRect.width * 0.44, 520),
+                height: 390
+            )
+        case .todos:
+            return CGSize(
+                width: min(screenRect.width * 0.48, 560),
+                height: min(screenRect.height * 0.72, 660)
             )
         }
     }
@@ -140,9 +147,16 @@ class NotchViewModel: ObservableObject {
             .store(in: &cancellables)
 
         events.mouseDown
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                self?.handleMouseDown()
+            .sink { [weak self] event in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleMouseDown(event)
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        self?.handleMouseDown(event)
+                    }
+                }
             }
             .store(in: &cancellables)
     }
@@ -182,19 +196,64 @@ class NotchViewModel: ObservableObject {
         }
     }
 
-    private func handleMouseDown() {
+    private static func isInteractiveAuxiliaryWindow(_ window: NSWindow) -> Bool {
+        guard window.isVisible, !(window is NotchPanel) else { return false }
+        let className = NSStringFromClass(type(of: window))
+        if className.contains("ToolTip") || className.contains("Tooltip") || className.contains("StatusBar") {
+            return false
+        }
+        return true
+    }
+
+    private static func isTransientPopoverWindow(_ window: NSWindow) -> Bool {
+        guard window.isVisible, !(window is NotchPanel) else { return false }
+        let className = NSStringFromClass(type(of: window))
+        if className.contains("ToolTip") || className.contains("Tooltip") || className.contains("StatusBar") {
+            return false
+        }
+        return className.contains("Popover")
+            || className.contains("Popup")
+            || className.contains("MenuWindow")
+            || className.contains("Calendar")
+            || className.contains("DatePicker")
+    }
+
+    private func handleMouseDown(_ event: NSEvent) {
         let location = NSEvent.mouseLocation
 
         switch status {
         case .opened:
+            // Never collapse the notch when clicking inside any auxiliary window of VibeNotch
+            // (e.g. SwiftUI .popover / 定时提醒弹窗, DatePicker calendar, NSMenu, floating todo window).
+            if let eventWindow = event.window, Self.isInteractiveAuxiliaryWindow(eventWindow) {
+                return
+            }
+
+            if NSApp.windows.contains(where: { Self.isInteractiveAuxiliaryWindow($0) && $0.frame.contains(location) }) {
+                return
+            }
+
+            // If a popover / transient child window is currently open above the notch
+            // (such as the reminder picker or DatePicker popup), let an outside click
+            // dismiss only the popover without collapsing the entire Dynamic Island.
+            let hasAttachedPopover = NSApp.windows.contains { window in
+                if let panel = window as? NotchPanel {
+                    return (panel.childWindows ?? []).contains(where: Self.isTransientPopoverWindow)
+                }
+                return Self.isTransientPopoverWindow(window)
+            }
+            if hasAttachedPopover {
+                return
+            }
+
             if geometry.isPointOutsidePanel(location, size: openedSize) {
                 notchClose()
                 // Re-post the click so it reaches the window/app behind us
                 repostClickAt(location)
             } else if geometry.notchScreenRect.contains(location) {
-                // Clicking notch while opened - only close if NOT in chat mode
-                if !isInChatMode {
-                    notchClose()
+                // Clicking notch while opened - only close if NOT in chat/todos interactive header
+                if !isInChatMode && contentType != .todos {
+                    // Let header tab buttons handle clicks cleanly
                 }
             }
         case .closed, .popping:
@@ -241,29 +300,23 @@ class NotchViewModel: ObservableObject {
         openReason = reason
         status = .opened
 
-        // Don't restore chat on notification - show instances list instead
         if reason == .notification {
             currentChatSession = nil
+            contentType = .instances
             return
         }
 
-        // Restore chat session if we had one open before
-        if let chatSession = currentChatSession {
-            // Avoid unnecessary updates if already showing this chat
-            if case .chat(let current) = contentType, current.sessionId == chatSession.sessionId {
-                return
-            }
-            contentType = .chat(chatSession)
+        // Default to Todos when user clicks or hovers the top notch
+        if contentType == .menu || isInChatMode {
+            currentChatSession = nil
+            contentType = .todos
         }
     }
 
     func notchClose() {
-        // Save chat session before closing if in chat mode
-        if case .chat(let session) = contentType {
-            currentChatSession = session
-        }
+        currentChatSession = nil
         status = .closed
-        contentType = .instances
+        contentType = .todos
     }
 
     func notchPop() {
@@ -277,7 +330,20 @@ class NotchViewModel: ObservableObject {
     }
 
     func toggleMenu() {
-        contentType = contentType == .menu ? .instances : .menu
+        contentType = contentType == .menu ? .todos : .menu
+    }
+
+    func showInstances() {
+        currentChatSession = nil
+        contentType = .instances
+    }
+
+    func showTodos() {
+        currentChatSession = nil
+        contentType = .todos
+        if status != .opened {
+            notchOpen(reason: .click)
+        }
     }
 
     func showChat(for session: SessionState) {

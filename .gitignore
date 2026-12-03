@@ -8,8 +8,11 @@ DerivedData/
 # User-specific Xcode files
 xcuserdata/
 
-# Swift Package Manager
+# Swift Package Manager & Local Distribution Artifacts
 .build/
+.swiftpm/
+dist/
+*.zip
 Packages/
 Package.resolved
 *.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/

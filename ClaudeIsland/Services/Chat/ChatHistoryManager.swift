@@ -18,6 +18,7 @@ class ChatHistoryManager: ObservableObject {
     /// discovery via hooks. (Hook events only give tool calls, not the
     /// full user/assistant text conversation.)
     private var jsonlParsedSessions: Set<String> = []
+    private var externalHistories: [String: [ChatHistoryItem]] = [:]
     private var cancellables = Set<AnyCancellable>()
 
     private init() {
@@ -48,6 +49,19 @@ class ChatHistoryManager: ObservableObject {
         await SessionStore.shared.process(.loadHistory(sessionId: sessionId, cwd: cwd))
     }
 
+    func loadExternalHistory(for session: SessionState) async {
+        if session.harness == .claudeCode {
+            await loadFromFile(sessionId: session.sessionId, cwd: session.cwd)
+            return
+        }
+        let items = await Task.detached(priority: .userInitiated) {
+            MultiHarnessMonitor.shared.loadChatHistory(for: session)
+        }.value
+        externalHistories[session.sessionId] = items
+        histories[session.sessionId] = items
+        jsonlParsedSessions.insert(session.sessionId)
+    }
+
     func syncFromFile(sessionId: String, cwd: String) async {
         let messages = await ConversationParser.shared.parseFullConversation(
             sessionId: sessionId,
@@ -73,15 +87,25 @@ class ChatHistoryManager: ObservableObject {
     func clearHistory(for sessionId: String) {
         jsonlParsedSessions.remove(sessionId)
         histories.removeValue(forKey: sessionId)
+        externalHistories.removeValue(forKey: sessionId)
         Task {
             await SessionStore.shared.process(.sessionEnded(sessionId: sessionId))
         }
     }
 
+    /// Releases cached conversation histories during hibernation (reloads seamlessly on demand)
+    func purgeInactiveCache() {
+        guard !histories.isEmpty || !externalHistories.isEmpty || !jsonlParsedSessions.isEmpty else { return }
+        histories.removeAll(keepingCapacity: false)
+        externalHistories.removeAll(keepingCapacity: false)
+        agentDescriptions.removeAll(keepingCapacity: false)
+        jsonlParsedSessions.removeAll(keepingCapacity: false)
+    }
+
     // MARK: - State Updates
 
     private func updateFromSessions(_ sessions: [SessionState]) {
-        var newHistories: [String: [ChatHistoryItem]] = [:]
+        var newHistories: [String: [ChatHistoryItem]] = externalHistories
         var newAgentDescriptions: [String: [String: String]] = [:]
         for session in sessions {
             let filteredItems = filterOutSubagentTools(session.chatItems)

@@ -2,7 +2,10 @@
 //  EventMonitors.swift
 //  ClaudeIsland
 //
-//  Singleton that aggregates all event monitors
+//  Singleton that aggregates global event monitors with hibernation-aware mouse-move gating:
+//  - Always keeps lightweight .leftMouseDown so clicking the physical notch wakes immediately
+//  - Toggles .mouseMoved off during Deep Hibernation / Low-Power mode (zero cursor wakeups!)
+//  - Omits global .leftMouseDragged to eliminate high-frequency drag wakeups across other apps
 //
 
 import AppKit
@@ -16,7 +19,7 @@ class EventMonitors {
 
     private var mouseMoveMonitor: EventMonitor?
     private var mouseDownMonitor: EventMonitor?
-    private var mouseDraggedMonitor: EventMonitor?
+    private var isMouseMoveActive = false
 
     private init() {
         setupMonitors()
@@ -26,22 +29,25 @@ class EventMonitors {
         mouseMoveMonitor = EventMonitor(mask: .mouseMoved) { [weak self] _ in
             self?.mouseLocation.send(NSEvent.mouseLocation)
         }
-        mouseMoveMonitor?.start()
 
         mouseDownMonitor = EventMonitor(mask: .leftMouseDown) { [weak self] event in
             self?.mouseDown.send(event)
         }
         mouseDownMonitor?.start()
+    }
 
-        mouseDraggedMonitor = EventMonitor(mask: .leftMouseDragged) { [weak self] _ in
-            self?.mouseLocation.send(NSEvent.mouseLocation)
+    func setMouseMoveTrackingEnabled(_ enabled: Bool) {
+        guard enabled != isMouseMoveActive else { return }
+        isMouseMoveActive = enabled
+        if enabled {
+            mouseMoveMonitor?.start()
+        } else {
+            mouseMoveMonitor?.stop()
         }
-        mouseDraggedMonitor?.start()
     }
 
     deinit {
         mouseMoveMonitor?.stop()
         mouseDownMonitor?.stop()
-        mouseDraggedMonitor?.stop()
     }
 }

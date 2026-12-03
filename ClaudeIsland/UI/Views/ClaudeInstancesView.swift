@@ -1,8 +1,8 @@
 //
 //  ClaudeInstancesView.swift
-//  ClaudeIsland
+//  VibeNotchMulti (Fork of farouqaldori/vibe-notch)
 //
-//  Minimal instances list matching Dynamic Island aesthetic
+//  Unified multi-harness sessions list (Antigravity + Codex + Claude Code) matching Dynamic Island aesthetic
 //
 
 import Combine
@@ -12,56 +12,154 @@ struct ClaudeInstancesView: View {
     @ObservedObject var sessionMonitor: ClaudeSessionMonitor
     @ObservedObject var viewModel: NotchViewModel
 
+    @State private var selectedHarness: AgentHarness? = nil
+
     var body: some View {
-        if sessionMonitor.instances.isEmpty {
-            emptyState
-        } else {
-            instancesList
+        VStack(spacing: 0) {
+            harnessFilterBar
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
+                .padding(.bottom, 6)
+
+            Divider()
+                .background(Color.white.opacity(0.08))
+
+            if sortedInstances.isEmpty {
+                emptyState
+            } else {
+                instancesList
+            }
         }
+    }
+
+    // MARK: - Harness Filter Bar
+
+    private var harnessFilterBar: some View {
+        HStack(spacing: 5) {
+            filterChip(
+                label: "全部",
+                color: .white,
+                count: sessionMonitor.instances.count,
+                isSelected: selectedHarness == nil
+            ) {
+                selectedHarness = nil
+            }
+
+            ForEach(AgentHarness.allCases) { harness in
+                let count = sessionMonitor.instances.filter { $0.harness == harness }.count
+                filterChip(
+                    label: harness.shortBadge,
+                    color: harness.accentColor,
+                    count: count,
+                    isSelected: selectedHarness == harness
+                ) {
+                    selectedHarness = (selectedHarness == harness) ? nil : harness
+                }
+            }
+
+            Spacer()
+
+            let workingCount = sessionMonitor.instances.filter { $0.phase.isActive }.count
+            let attentionCount = sessionMonitor.pendingApprovalCount
+            let unreadCount = sessionMonitor.unreadFinishedCount
+
+            if unreadCount > 0 {
+                Button {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        sessionMonitor.markAllAsRead()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10))
+                        Text("\(unreadCount) 新完结 · 全部已读")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundColor(TerminalColors.green)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3)
+                    .background(TerminalColors.green.opacity(0.14))
+                    .overlay(
+                        Capsule().strokeBorder(TerminalColors.green.opacity(0.35), lineWidth: 0.7)
+                    )
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("将所有已完结对话标记为已读")
+            } else if attentionCount > 0 {
+                Text("🔔 \(attentionCount) 待确认")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(TerminalColors.amber)
+            } else if workingCount > 0 {
+                Text("\(workingCount) 运行中")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.45))
+            }
+        }
+    }
+
+    private func filterChip(label: String, color: Color, count: Int, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if label != "全部" {
+                    Circle()
+                        .fill(color)
+                        .frame(width: 5, height: 5)
+                }
+                Text(label)
+                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(isSelected ? .black.opacity(0.65) : .white.opacity(0.38))
+            }
+            .foregroundColor(isSelected ? .black : .white.opacity(0.7))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(isSelected ? Color.white.opacity(0.92) : Color.white.opacity(0.08))
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Empty State
 
     private var emptyState: some View {
         VStack(spacing: 8) {
-            Text("No sessions")
+            Text(selectedHarness == nil ? "暂无活跃 AI 会话" : "暂无 \(selectedHarness!.displayName) 会话")
                 .font(.system(size: 13, weight: .medium))
-                .foregroundColor(.white.opacity(0.4))
+                .foregroundColor(.white.opacity(0.45))
 
-            Text("Run claude in terminal")
+            Text("正在自动监听 Antigravity (agy) · Codex · Claude Code")
                 .font(.system(size: 11))
-                .foregroundColor(.white.opacity(0.25))
+                .foregroundColor(.white.opacity(0.28))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Instances List
 
-    /// Priority: active (approval/processing/compacting) > waitingForInput > idle
-    /// Secondary sort: by last user message date (stable - doesn't change when agent responds)
-    /// Note: approval requests stay in their date-based position to avoid layout shift
+    /// Priority: waitingForApproval > unreadFinished > processing/compacting > waitingForInput > idle
     private var sortedInstances: [SessionState] {
-        sessionMonitor.instances.sorted { a, b in
-            let priorityA = phasePriority(a.phase)
-            let priorityB = phasePriority(b.phase)
-            if priorityA != priorityB {
-                return priorityA < priorityB
+        sessionMonitor.instances
+            .filter { selectedHarness == nil || $0.harness == selectedHarness }
+            .sorted { a, b in
+                let priorityA = sessionPriority(a)
+                let priorityB = sessionPriority(b)
+                if priorityA != priorityB {
+                    return priorityA < priorityB
+                }
+                return a.lastActivity > b.lastActivity
             }
-            // Sort by last user message date (more recent first)
-            // Fall back to lastActivity if no user messages yet
-            let dateA = a.lastUserMessageDate ?? a.lastActivity
-            let dateB = b.lastUserMessageDate ?? b.lastActivity
-            return dateA > dateB
-        }
     }
 
-    /// Lower number = higher priority
-    /// Approval requests share priority with processing to maintain stable ordering
-    private func phasePriority(_ phase: SessionPhase) -> Int {
-        switch phase {
-        case .waitingForApproval, .processing, .compacting: return 0
-        case .waitingForInput: return 1
-        case .idle, .ended: return 2
+    private func sessionPriority(_ session: SessionState) -> Int {
+        if session.phase.isWaitingForApproval { return 0 }
+        if sessionMonitor.isUnreadFinished(session.sessionId) { return 1 }
+        switch session.phase {
+        case .processing, .compacting: return 2
+        case .waitingForInput: return 3
+        case .idle, .ended: return 4
+        case .waitingForApproval: return 0
         }
     }
 
@@ -69,17 +167,31 @@ struct ClaudeInstancesView: View {
         ScrollView(.vertical, showsIndicators: false) {
             LazyVStack(spacing: 2) {
                 ForEach(sortedInstances) { session in
+                    let isUnread = sessionMonitor.isUnreadFinished(session.sessionId)
                     InstanceRow(
                         session: session,
-                        onFocus: { focusSession(session) },
-                        onChat: { openChat(session) },
+                        isUnreadFinished: isUnread,
+                        onMarkRead: { sessionMonitor.markAsRead(sessionId: session.sessionId) },
+                        onFocus: {
+                            sessionMonitor.markAsRead(sessionId: session.sessionId)
+                            focusSession(session)
+                        },
+                        onChat: {
+                            sessionMonitor.markAsRead(sessionId: session.sessionId)
+                            openChat(session)
+                        },
                         onArchive: { archiveSession(session) },
                         onApprove: { approveSession(session) },
-                        onReject: { rejectSession(session) }
+                        onReject: { rejectSession(session) },
+                        onPromoteTodo: {
+                            sessionMonitor.markAsRead(sessionId: session.sessionId)
+                            promoteToTodo(session)
+                        }
                     )
                     .id(session.stableId)
                 }
             }
+            .padding(.horizontal, 4)
             .padding(.vertical, 4)
         }
         .scrollBounceBehavior(.basedOnSize)
@@ -88,14 +200,23 @@ struct ClaudeInstancesView: View {
     // MARK: - Actions
 
     private func focusSession(_ session: SessionState) {
-        guard session.isInTmux else { return }
-
-        Task {
-            if let pid = session.pid {
-                _ = await YabaiController.shared.focusWindow(forClaudePid: pid)
-            } else {
-                _ = await YabaiController.shared.focusWindow(forWorkingDirectory: session.cwd)
+        if session.harness == .claudeCode && session.isInTmux {
+            Task {
+                let hasYabai = await WindowFinder.shared.isYabaiAvailable()
+                if hasYabai {
+                    if let pid = session.pid {
+                        _ = await YabaiController.shared.focusWindow(forClaudePid: pid)
+                    } else {
+                        _ = await YabaiController.shared.focusWindow(forWorkingDirectory: session.cwd)
+                    }
+                    return
+                }
+                await MainActor.run {
+                    MultiHarnessMonitor.shared.focusApp(for: session)
+                }
             }
+        } else {
+            MultiHarnessMonitor.shared.focusApp(for: session)
         }
     }
 
@@ -114,70 +235,95 @@ struct ClaudeInstancesView: View {
     private func archiveSession(_ session: SessionState) {
         sessionMonitor.archiveSession(sessionId: session.sessionId)
     }
+
+    private func promoteToTodo(_ session: SessionState) {
+        TodoStore.shared.promoteFromSession(session)
+    }
 }
 
 // MARK: - Instance Row
 
 struct InstanceRow: View {
     let session: SessionState
+    let isUnreadFinished: Bool
+    let onMarkRead: () -> Void
     let onFocus: () -> Void
     let onChat: () -> Void
     let onArchive: () -> Void
     let onApprove: () -> Void
     let onReject: () -> Void
+    let onPromoteTodo: () -> Void
 
     @State private var isHovered = false
     @State private var spinnerPhase = 0
-    @State private var isYabaiAvailable = false
+    @State private var promotedFlash = false
 
-    private let claudeOrange = Color(red: 0.85, green: 0.47, blue: 0.34)
     private let spinnerSymbols = ["·", "✢", "✳", "∗", "✻", "✽"]
     private let spinnerTimer = Timer.publish(every: 0.15, on: .main, in: .common).autoconnect()
 
-    /// Whether we're showing the approval UI
     private var isWaitingForApproval: Bool {
         session.phase.isWaitingForApproval
     }
 
-    /// Whether the pending tool requires interactive input (not just approve/deny)
-    private var isInteractiveTool: Bool {
-        guard let toolName = session.pendingToolName else { return false }
-        return toolName == "AskUserQuestion"
+    /// Only live Claude Code hook sessions support inline Allow/Deny over Unix socket
+    private var canInlineApprove: Bool {
+        isWaitingForApproval && session.harness == .claudeCode && session.pendingToolName != "AskUserQuestion"
     }
 
-    /// Status text based on session phase (fallback when no other content)
     private var phaseStatusText: String {
         switch session.phase {
-        case .processing:
-            return "Processing..."
-        case .compacting:
-            return "Compacting..."
-        case .waitingForInput:
-            return "Ready"
-        case .waitingForApproval:
-            return "Waiting for approval"
-        case .idle:
-            return "Idle"
-        case .ended:
-            return "Ended"
+        case .processing: return "正在处理中..."
+        case .compacting: return "正在压缩上下文..."
+        case .waitingForInput: return "已完成 · 等待你的指示"
+        case .waitingForApproval: return "等待你确认"
+        case .idle: return "空闲"
+        case .ended: return "已结束"
         }
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            // State indicator on left
+        HStack(alignment: .center, spacing: 9) {
             stateIndicator
                 .frame(width: 14)
 
-            // Text content
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    // Harness Badge (AGY / Codex / CC)
+                    Text(session.harness.shortBadge)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(session.harness.accentColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(session.harness.accentColor.opacity(0.16))
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+
+                    // Project Name Pill
+                    if !session.projectName.isEmpty && session.projectName != session.displayTitle {
+                        Text(session.projectName)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.75))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.white.opacity(0.09))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .lineLimit(1)
+                    }
+
                     Text(session.displayTitle)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.system(size: 12.5, weight: isUnreadFinished ? .semibold : .medium))
                         .foregroundColor(.white)
                         .lineLimit(1)
 
-                    // Token usage indicator
+                    if isUnreadFinished {
+                        Text("新完结")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(TerminalColors.green)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(TerminalColors.green.opacity(0.16))
+                            .clipShape(Capsule())
+                    }
+
                     if session.usage.totalTokens > 0 {
                         Text(session.usage.formattedTotal)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
@@ -185,98 +331,14 @@ struct InstanceRow: View {
                     }
                 }
 
-                // Show tool call when waiting for approval, otherwise last activity
-                if isWaitingForApproval, let toolName = session.pendingToolName {
-                    // Show tool name in amber + input on same line
-                    HStack(spacing: 4) {
-                        Text(MCPToolFormatter.formatToolName(toolName))
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundColor(TerminalColors.amber.opacity(0.9))
-                        if isInteractiveTool {
-                            Text("Needs your input")
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.5))
-                                .lineLimit(1)
-                        } else if let input = session.pendingToolInput {
-                            Text(input)
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.5))
-                                .lineLimit(1)
-                        }
-                    }
-                } else if let role = session.lastMessageRole {
-                    switch role {
-                    case "tool":
-                        // Tool call - show tool name + input
-                        HStack(spacing: 4) {
-                            if let toolName = session.lastToolName {
-                                Text(MCPToolFormatter.formatToolName(toolName))
-                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                    .foregroundColor(.white.opacity(0.5))
-                            }
-                            if let input = session.lastMessage {
-                                Text(input)
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.white.opacity(0.4))
-                                    .lineLimit(1)
-                            }
-                        }
-                    case "user":
-                        // User message - prefix with "You:"
-                        HStack(spacing: 4) {
-                            Text("You:")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(.white.opacity(0.5))
-                            if let msg = session.lastMessage {
-                                Text(msg)
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.white.opacity(0.4))
-                                    .lineLimit(1)
-                            }
-                        }
-                    default:
-                        // Assistant message - just show text
-                        if let msg = session.lastMessage {
-                            Text(msg)
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.4))
-                                .lineLimit(1)
-                        }
-                    }
-                } else if let lastMsg = session.lastMessage {
-                    Text(lastMsg)
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.4))
-                        .lineLimit(1)
-                } else {
-                    // Fallback: show phase-based status when no other content
-                    Text(phaseStatusText)
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.4))
-                        .lineLimit(1)
-                }
+                // Subtitle: what AI is currently doing or waiting for
+                subtitleView
             }
 
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
 
-            // Action icons or approval buttons
-            if isWaitingForApproval && isInteractiveTool {
-                // Interactive tools like AskUserQuestion - show chat + terminal buttons
-                HStack(spacing: 8) {
-                    IconButton(icon: "bubble.left") {
-                        onChat()
-                    }
-
-                    // Go to Terminal button (only if yabai available)
-                    if isYabaiAvailable {
-                        TerminalButton(
-                            isEnabled: session.isInTmux,
-                            onTap: { onFocus() }
-                        )
-                    }
-                }
-                .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            } else if isWaitingForApproval {
+            // Right-side actions
+            if canInlineApprove {
                 InlineApprovalButtons(
                     onChat: onChat,
                     onApprove: onApprove,
@@ -284,44 +346,136 @@ struct InstanceRow: View {
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.9)))
             } else {
-                HStack(spacing: 8) {
-                    // Chat icon - always show
+                HStack(spacing: 4) {
+                    // 1-click promote to personal My Todos
+                    IconButton(
+                        icon: promotedFlash ? "checkmark" : "checklist",
+                        tint: promotedFlash ? TerminalColors.green : nil
+                    ) {
+                        onPromoteTodo()
+                        promotedFlash = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                            promotedFlash = false
+                        }
+                    }
+                    .help("转入「我的待办」")
+
+                    // View live transcript
                     IconButton(icon: "bubble.left") {
                         onChat()
                     }
+                    .help("查看对话记录")
 
-                    // Focus icon (only for tmux instances with yabai)
-                    if session.isInTmux && isYabaiAvailable {
-                        IconButton(icon: "eye") {
-                            onFocus()
-                        }
+                    // Jump straight to Antigravity / Terminal
+                    IconButton(icon: "arrow.up.forward.app") {
+                        onFocus()
                     }
+                    .help("切换到 \(session.harness.displayName)")
 
-                    // Archive button - only for idle or completed sessions
+                    // Archive idle/completed session
                     if session.phase == .idle || session.phase == .waitingForInput {
                         IconButton(icon: "archivebox") {
                             onArchive()
                         }
+                        .help("归档此会话")
                     }
                 }
                 .transition(.opacity.combined(with: .scale(scale: 0.9)))
             }
         }
         .padding(.leading, 8)
-        .padding(.trailing, 14)
-        .padding(.vertical, 10)
+        .padding(.trailing, 10)
+        .padding(.vertical, 8)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
             onChat()
         }
+        .onTapGesture {
+            if isUnreadFinished {
+                onMarkRead()
+            }
+        }
         .animation(.spring(response: 0.3, dampingFraction: 0.8), value: isWaitingForApproval)
         .background(
-            RoundedRectangle(cornerRadius: 12)
-                .fill(isHovered ? Color.white.opacity(0.06) : Color.clear)
+            RoundedRectangle(cornerRadius: 11)
+                .fill(
+                    isHovered
+                        ? Color.white.opacity(0.07)
+                        : (isWaitingForApproval
+                            ? TerminalColors.amber.opacity(0.07)
+                            : (isUnreadFinished ? TerminalColors.green.opacity(0.075) : Color.clear))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11)
+                .strokeBorder(
+                    isUnreadFinished && !isWaitingForApproval ? TerminalColors.green.opacity(0.28) : Color.clear,
+                    lineWidth: 0.75
+                )
         )
         .onHover { isHovered = $0 }
-        .task {
-            isYabaiAvailable = await WindowFinder.shared.isYabaiAvailable()
+    }
+
+    @ViewBuilder
+    private var subtitleView: some View {
+        if isWaitingForApproval, let toolName = session.pendingToolName {
+            HStack(spacing: 4) {
+                Text(MCPToolFormatter.formatToolName(toolName))
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(TerminalColors.amber.opacity(0.95))
+                if let input = session.pendingToolInput ?? session.lastMessage {
+                    Text(input)
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.55))
+                        .lineLimit(1)
+                }
+            }
+        } else if let role = session.lastMessageRole {
+            switch role {
+            case "tool":
+                HStack(spacing: 4) {
+                    if let toolName = session.lastToolName {
+                        Text(MCPToolFormatter.formatToolName(toolName))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundColor(session.harness.accentColor.opacity(0.85))
+                    }
+                    if let input = session.lastMessage {
+                        Text(input)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.45))
+                            .lineLimit(1)
+                    }
+                }
+            case "user":
+                HStack(spacing: 4) {
+                    Text("You:")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(.white.opacity(0.5))
+                    if let msg = session.lastMessage {
+                        Text(msg)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.42))
+                            .lineLimit(1)
+                    }
+                }
+            default:
+                if let msg = session.lastMessage {
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.45))
+                        .lineLimit(1)
+                }
+            }
+        } else if let lastMsg = session.lastMessage {
+            Text(lastMsg)
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.45))
+                .lineLimit(1)
+        } else {
+            Text(phaseStatusText)
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.4))
+                .lineLimit(1)
         }
     }
 
@@ -331,7 +485,7 @@ struct InstanceRow: View {
         case .processing, .compacting:
             Text(spinnerSymbols[spinnerPhase % spinnerSymbols.count])
                 .font(.system(size: 12, weight: .bold))
-                .foregroundColor(claudeOrange)
+                .foregroundColor(session.harness.accentColor)
                 .onReceive(spinnerTimer) { _ in
                     spinnerPhase = (spinnerPhase + 1) % spinnerSymbols.count
                 }
@@ -348,16 +502,14 @@ struct InstanceRow: View {
                 .frame(width: 6, height: 6)
         case .idle, .ended:
             Circle()
-                .fill(Color.white.opacity(0.2))
+                .fill(Color.white.opacity(0.22))
                 .frame(width: 6, height: 6)
         }
     }
-
 }
 
 // MARK: - Inline Approval Buttons
 
-/// Compact inline approval buttons with staggered animation
 struct InlineApprovalButtons: View {
     let onChat: () -> Void
     let onApprove: () -> Void
@@ -369,7 +521,6 @@ struct InlineApprovalButtons: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            // Chat button
             IconButton(icon: "bubble.left") {
                 onChat()
             }
@@ -424,6 +575,7 @@ struct InlineApprovalButtons: View {
 
 struct IconButton: View {
     let icon: String
+    var tint: Color? = nil
     let action: () -> Void
 
     @State private var isHovered = false
@@ -434,7 +586,7 @@ struct IconButton: View {
         } label: {
             Image(systemName: icon)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundColor(isHovered ? .white.opacity(0.8) : .white.opacity(0.4))
+                .foregroundColor(tint ?? (isHovered ? .white.opacity(0.85) : .white.opacity(0.42)))
                 .frame(width: 24, height: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 6)
@@ -446,7 +598,7 @@ struct IconButton: View {
     }
 }
 
-// MARK: - Compact Terminal Button (inline in description)
+// MARK: - Compact Terminal Button
 
 struct CompactTerminalButton: View {
     let isEnabled: Bool

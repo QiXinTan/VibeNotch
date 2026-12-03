@@ -76,6 +76,18 @@ class NotchPanel: NSPanel {
             // Check if any view wants to handle this event
             if let contentView = self.contentView,
                contentView.hitTest(locationInWindow) == nil {
+                // While a child popover (e.g. 定时提醒弹窗) is open, let macOS dismiss
+                // the popover cleanly without setting ignoresMouseEvents = true or reposting clicks.
+                let hasChildPopover = (self.childWindows ?? []).contains { child in
+                    guard child.isVisible else { return false }
+                    let cls = NSStringFromClass(type(of: child))
+                    return !cls.contains("ToolTip") && !cls.contains("Tooltip")
+                }
+                if hasChildPopover {
+                    super.sendEvent(event)
+                    return
+                }
+
                 // No view wants this event - pass it through to windows behind
                 // by temporarily ignoring mouse events and re-posting
                 let screenLocation = convertPoint(toScreen: locationInWindow)
@@ -86,6 +98,12 @@ class NotchPanel: NSPanel {
                     self?.repostMouseEvent(event, at: screenLocation)
                 }
                 return
+            }
+
+            // Clicking inside the opened panel ensures VibeNotch is key so ⌘Z / ⇧⌘Z / Esc work immediately
+            if event.type == .leftMouseDown && (!NSApp.isActive || !self.isKeyWindow) {
+                NSApp.activate(ignoringOtherApps: true)
+                self.makeKey()
             }
         }
 

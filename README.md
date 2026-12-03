@@ -1,59 +1,50 @@
-<div align="center">
-  <img src="ClaudeIsland/Assets.xcassets/AppIcon.appiconset/icon_128x128.png" alt="Logo" width="100" height="100">
-  <h3 align="center">Vibe Notch (previously Claude Island)</h3>
-  <p align="center">
-    A macOS menu bar app that brings Dynamic Island-style notifications to Claude Code CLI sessions.
-    <br />
-    <br />
-    <a href="https://github.com/farouqaldori/vibe-notch/releases/latest" target="_blank" rel="noopener noreferrer">
-      <img src="https://img.shields.io/github/v/release/farouqaldori/vibe-notch?style=rounded&color=white&labelColor=000000&label=release" alt="Release Version" />
-    </a>
-    <a href="#" target="_blank" rel="noopener noreferrer">
-      <img alt="GitHub Downloads" src="https://img.shields.io/github/downloads/farouqaldori/vibe-notch/total?style=rounded&color=white&labelColor=000000">
-    </a>
-  </p>
-</div>
+# VibeNotch (Multi-Harness + 个人待办树)
 
-> **🟢 Actively maintained**
->
-> Launched v1.2 in December 2025, then took a 4-month break. v1.3 (April 2026) works through the backlog of contributor PRs and bug reports and kicks off a regular cadence again. Open PRs and issues are being reviewed — thanks for your patience.
+基于 [farouqaldori/vibe-notch](https://github.com/farouqaldori/vibe-notch) 二次开发的原生 macOS 灵动岛与桌面浮窗待办应用（SwiftUI + AppKit，零第三方运行时依赖）。
 
-## Features
+## 核心特性
 
-- **Notch UI** — Animated overlay that expands from the MacBook notch
-- **Live Session Monitoring** — Track multiple Claude Code sessions in real-time
-- **Permission Approvals** — Approve or deny tool executions directly from the notch
-- **Chat History** — View full conversation history with markdown rendering
-- **Auto-Setup** — Hooks install automatically on first launch
+- **静默灵动岛 + 可拆卸桌面浮窗**：
+  - 灵动岛收起时彻底静默融入物理刘海，不展示误导性数字或杂乱动画，点击刘海或按 `⌥⇧N` 即可展开；
+  - 按 `⌥⇧F`（或点展开栏小窗图标 / 菜单栏）一键唤出独立暗色玻璃**桌面浮窗**，支持自由拖动、四边缩放、置顶/普通窗口切换、3 档透明度（`100% / 90% / 78%`），并与灵动岛实时共享同一份数据。
+- **Python 缩进式层级待办树 & 120fps 顺滑交互**：
+  - 按本地项目自动分组，支持自由拖拽任务卡片、项目分组和子任务层级（左右拖动直接调整缩进层级，无需手动切换串/并行）；
+  - 基于 `Layout + Animatable` 的 120fps 幕帘式平滑折叠容器（单击 0ms 立即展开/收起，双击原地编辑，点 `+` 直接在对应标题下方插入）；
+  - 全局多步快照撤回 `⌘Z` / 重做 `⇧⌘Z`（中英文输入法通用，撤回已完成任务时立即停止庆祝与震动）。
+- **定时提醒（主任务 / 子任务全支持）**：
+  - 悬停任务点 `🔔` 或右键一键设置（`5m / 15m / 30m / 1h / 2h / 今天 18:00 / 明早 09:00`、快捷输入 `10m / 1.5h / 14:30` 或精确时间选择器）；
+  - 到点触发零轮询精确唤醒：触控板轻柔双波震动 + 右上角非抢焦点暗色玻璃提醒卡片（一键 `完成` / `+10分` / `+30分` / `知道了`）+ 面板顶部提醒条 + macOS 静音系统通知。
+- **轻柔变频触控板反馈（5 秒内完成，零音响外放）**：
+  - 点击圆圈 `○` 立即完成并触发约 `4.2s` 轻柔原生 Force Touch 变频连震；长按任务标题 `2.0s` 蓄力（最后冲刺加速至 ~41Hz）接 `2.6s` 变频连震；
+  - 纯原生 `NSHapticFeedbackManager`（7 套变频节奏随机变奏，无刺耳音、无音响发声）。
+- **智能休眠与极低功耗架构**：
+  - **AI 状态按需扫描**：仅在展开并切换到「AI 状态」页时轮询本地 Claude Code / Antigravity / Codex 会话，其余时间 0 轮询；
+  - **自动休眠 & 一键深度休眠**：合上面板后自动释放隐藏窗口 GPU 图层与会话/聊天缓存，支持「极低功耗模式（关闭全局鼠标移动监测）」与菜单栏/设置内一键「🌙 立即休眠」，定时提醒采用单次精确截止唤醒（无提醒时 0 后台定时器）。
 
-## Requirements
+## 环境要求
 
-- macOS 15.6+
-- Claude Code CLI
+- macOS 15.0+（Apple Silicon / Intel）
+- Xcode Command Line Tools（`xcode-select --install`，仅需 Swift 工具链，无需完整 Xcode）
 
-## Install
-
-Download the latest release or build from source:
+## 一键编译与安装
 
 ```bash
-xcodebuild -scheme ClaudeIsland -configuration Release build
+./scripts/build_local.sh
+open ~/Applications/VibeNotch.app
 ```
 
-## How It Works
+> 所有个人待办、提醒、项目顺序与成就数据均保存在本机 `~/.vibe-notch-multi/` 目录，不会提交至代码仓库。
 
-Vibe Notch installs hooks into `~/.claude/hooks/` that communicate session state via a Unix socket. The app listens for events and displays them in the notch overlay.
+## 常用快捷键
 
-When Claude needs permission to run a tool, the notch expands with approve/deny buttons—no need to switch to the terminal.
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `⌥⇧N` | 展开 / 收起灵动岛 |
+| `⌥⇧F` | 打开 / 关闭桌面浮窗 |
+| `⌥⇧T` | 直接打开「我的待办」 |
+| `⌘Z` / `⇧⌘Z` | 撤回 / 重做待办操作（撤回完成即时停震） |
+| `Esc` | 退出标题编辑或收起当前展开输入框 |
 
-## Analytics
+## 开源许可
 
-Vibe Notch uses Mixpanel to collect anonymous usage data:
-
-- **App Launched** — App version, build number, macOS version
-- **Session Started** — When a new Claude Code session is detected
-
-No personal data or conversation content is collected.
-
-## License
-
-Apache 2.0
+Apache 2.0（详见 [LICENSE.md](LICENSE.md)）

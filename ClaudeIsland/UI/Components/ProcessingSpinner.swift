@@ -26,9 +26,3 @@ struct ProcessingSpinner: View {
             }
     }
 }
-
-#Preview {
-    ProcessingSpinner()
-        .frame(width: 30, height: 30)
-        .background(.black)
-}

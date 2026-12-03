@@ -9,7 +9,6 @@ import ApplicationServices
 import Combine
 import SwiftUI
 import ServiceManagement
-import Sparkle
 
 // MARK: - NotchMenuView
 
@@ -18,20 +17,90 @@ struct NotchMenuView: View {
     @ObservedObject private var updateManager = UpdateManager.shared
     @ObservedObject private var screenSelector = ScreenSelector.shared
     @ObservedObject private var soundSelector = SoundSelector.shared
+    @ObservedObject private var powerManager = PowerSleepManager.shared
+    @ObservedObject private var floatingWindow = FloatingTodoWindowController.shared
     @State private var hooksInstalled: Bool = false
     @State private var launchAtLogin: Bool = false
+    @State private var memoryMB: Double = 0
 
     var body: some View {
-        // ScrollView so the menu gracefully scrolls when content exceeds the
-        // panel height (e.g. both picker rows expanded on a small panel).
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 4) {
-                // Back button
+                // Header Row: Back + Live Physical Memory Readout
+                HStack(spacing: 8) {
+                    Button {
+                        viewModel.toggleMenu()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("返回")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(powerManager.isHibernating ? TerminalColors.amber : TerminalColors.green)
+                            .frame(width: 6, height: 6)
+                        Text(String(format: "内存 %.0f MB · %@", memoryMB, powerManager.isHibernating ? "休眠省电" : "运行中"))
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.65))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.05))
+                    .clipShape(Capsule())
+                }
+                .padding(.horizontal, 4)
+                .padding(.bottom, 2)
+
+                Divider()
+                    .background(Color.white.opacity(0.08))
+                    .padding(.vertical, 4)
+
+                // Power, Hibernation & Floating Window Controls
                 MenuRow(
-                    icon: "chevron.left",
-                    label: "Back"
+                    icon: floatingWindow.isVisible ? "macwindow.on.rectangle" : "macwindow",
+                    label: floatingWindow.isVisible ? "关闭桌面浮窗 (⌥⇧F)" : "打开桌面浮窗 (⌥⇧F)"
                 ) {
-                    viewModel.toggleMenu()
+                    if floatingWindow.isVisible {
+                        floatingWindow.hide()
+                    } else {
+                        viewModel.notchClose()
+                        floatingWindow.show(activate: true)
+                    }
+                }
+
+                MenuToggleRow(
+                    icon: "moon.zzz",
+                    label: "自动智能休眠（合上释放内存）",
+                    isOn: powerManager.autoSleepEnabled
+                ) {
+                    powerManager.autoSleepEnabled.toggle()
+                }
+
+                MenuToggleRow(
+                    icon: "bolt.batteryblock",
+                    label: "极低功耗（关闭悬停追踪，仅点击展开）",
+                    isOn: powerManager.disableHoverWake
+                ) {
+                    powerManager.disableHoverWake.toggle()
+                }
+
+                MenuRow(
+                    icon: "sparkles",
+                    label: "立即休眠并释放缓存内存"
+                ) {
+                    powerManager.hibernateNow(closeOpenWindows: true)
                 }
 
                 Divider()
@@ -50,7 +119,7 @@ struct NotchMenuView: View {
                 // System settings
                 MenuToggleRow(
                     icon: "power",
-                    label: "Launch at Login",
+                    label: "开机自动启动",
                     isOn: launchAtLogin
                 ) {
                     do {
@@ -68,7 +137,7 @@ struct NotchMenuView: View {
 
                 MenuToggleRow(
                     icon: "arrow.triangle.2.circlepath",
-                    label: "Hooks",
+                    label: "Claude Code Hooks",
                     isOn: hooksInstalled
                 ) {
                     if hooksInstalled {
@@ -86,25 +155,9 @@ struct NotchMenuView: View {
                     .background(Color.white.opacity(0.08))
                     .padding(.vertical, 4)
 
-                // About
-                UpdateRow(updateManager: updateManager)
-
-                MenuRow(
-                    icon: "star",
-                    label: "Star on GitHub"
-                ) {
-                    if let url = URL(string: "https://github.com/farouqaldori/vibe-notch") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-
-                Divider()
-                    .background(Color.white.opacity(0.08))
-                    .padding(.vertical, 4)
-
                 MenuRow(
                     icon: "xmark.circle",
-                    label: "Quit",
+                    label: "退出 VibeNotch",
                     isDestructive: true
                 ) {
                     NSApplication.shared.terminate(nil)
@@ -128,6 +181,7 @@ struct NotchMenuView: View {
         hooksInstalled = HookInstaller.isInstalled()
         launchAtLogin = SMAppService.mainApp.status == .enabled
         screenSelector.refreshScreens()
+        memoryMB = PowerSleepManager.currentMemoryFootprintMB()
     }
 }
 

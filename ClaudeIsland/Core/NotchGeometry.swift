@@ -26,9 +26,10 @@ struct NotchGeometry: Sendable {
 
     /// The opened panel rect in screen coordinates for a given size
     func openedScreenRect(for size: CGSize) -> CGRect {
-        // Match the actual rendered panel size (tuned to match visual output)
-        let width = size.width - 6
-        let height = size.height - 30
+        // Cover the full rendered panel including rounded corners & bottom padding
+        // so clicks on bottom controls never falsely register as outside-panel closes.
+        let width = size.width + 8
+        let height = size.height + 4
         return CGRect(
             x: screenRect.midX - width / 2,
             y: screenRect.maxY - height,

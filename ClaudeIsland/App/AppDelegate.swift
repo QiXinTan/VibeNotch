@@ -1,38 +1,34 @@
+//
+//  AppDelegate.swift
+//  VibeNotchMulti (Fork of farouqaldori/vibe-notch)
+//
+//  Always-on-top Dynamic Island lifecycle, Menu Bar backup status item, and global hotkeys
+//
+
 import AppKit
-import IOKit
-import Mixpanel
-import Sparkle
+import Carbon
+import Combine
 import SwiftUI
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowManager: WindowManager?
     private var screenObserver: ScreenObserver?
-    private var updateCheckTimer: Timer?
+    private var statusItem: NSStatusItem?
+    private var hotKeyHandlerRef: EventHandlerRef?
+    private var hotKeyRefs: [EventHotKeyRef] = []
+    private var cancellables = Set<AnyCancellable>()
+    private var latestSessions: [SessionState] = []
 
     static var shared: AppDelegate?
-    let updater: SPUUpdater
-    private let userDriver: NotchUserDriver
 
     var windowController: NotchWindowController? {
         windowManager?.windowController
     }
 
     override init() {
-        userDriver = NotchUserDriver()
-        updater = SPUUpdater(
-            hostBundle: Bundle.main,
-            applicationBundle: Bundle.main,
-            userDriver: userDriver,
-            delegate: nil
-        )
         super.init()
         AppDelegate.shared = self
-
-        do {
-            try updater.start()
-        } catch {
-            print("Failed to start Sparkle updater: \(error)")
-        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -41,34 +37,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        Mixpanel.initialize(token: "49814c1436104ed108f3fc4735228496")
-
-        let distinctId = getOrCreateDistinctId()
-        Mixpanel.mainInstance().identify(distinctId: distinctId)
-
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "unknown"
-        let osVersion = Foundation.ProcessInfo.processInfo.operatingSystemVersionString
-
-        Mixpanel.mainInstance().registerSuperProperties([
-            "app_version": version,
-            "build_number": build,
-            "macos_version": osVersion
-        ])
-
-        fetchAndRegisterClaudeVersion()
-
-        Mixpanel.mainInstance().people.set(properties: [
-            "app_version": version,
-            "build_number": build,
-            "macos_version": osVersion
-        ])
-
-        Mixpanel.mainInstance().track(event: "App Launched")
-        Mixpanel.mainInstance().flush()
-
-        HookInstaller.installIfNeeded()
+        // Accessory policy allows NotchPanel to float cleanly above fullscreen apps & all Spaces
         NSApplication.shared.setActivationPolicy(.accessory)
+        setupEditMenu()
 
         windowManager = WindowManager()
         _ = windowManager?.setupNotchWindow()
@@ -77,13 +48,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self?.handleScreenChange()
         }
 
-        if updater.canCheckForUpdates {
-            updater.checkForUpdates()
-        }
+        setupStatusItem()
+        setupGlobalHotKeys()
+        observeStatusUpdates()
 
-        updateCheckTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
-            guard let updater = self?.updater, updater.canCheckForUpdates else { return }
-            updater.checkForUpdates()
+        TaskReminderManager.shared.start()
+        PowerSleepManager.shared.start()
+        if FloatingTodoWindowController.shared.wasOpenOnLastQuit {
+            FloatingTodoWindowController.shared.show(activate: false)
         }
     }
 
@@ -92,100 +64,273 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        Mixpanel.mainInstance().flush()
-        updateCheckTimer?.invalidate()
+        PowerSleepManager.shared.stop()
+        TaskReminderManager.shared.stop()
+        MultiHarnessMonitor.shared.stop()
+        for ref in hotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        if let handler = hotKeyHandlerRef {
+            RemoveEventHandler(handler)
+        }
         screenObserver = nil
     }
 
-    private func getOrCreateDistinctId() -> String {
-        let key = "mixpanel_distinct_id"
+    // MARK: - Edit Menu (for Cmd+C/V/A/Z in Todo & Chat inputs)
 
-        if let existingId = UserDefaults.standard.string(forKey: key) {
-            return existingId
-        }
+    private func setupEditMenu() {
+        let mainMenu = NSMenu()
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "退出 VibeNotch", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appItem.submenu = appMenu
 
-        let platformExpert = IOServiceGetMatchingService(
-            kIOMainPortDefault,
-            IOServiceMatching("IOPlatformExpertDevice")
-        )
-        defer { IOObjectRelease(platformExpert) }
+        let editItem = NSMenuItem()
+        mainMenu.addItem(editItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(NSMenuItem(title: "Undo", action: Selector(("undo:")), keyEquivalent: "z"))
+        editMenu.addItem(NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z"))
+        editMenu.addItem(.separator())
+        editMenu.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editItem.submenu = editMenu
 
-        if let uuid = IORegistryEntryCreateCFProperty(
-            platformExpert,
-            kIOPlatformUUIDKey as CFString,
-            kCFAllocatorDefault,
-            0
-        )?.takeRetainedValue() as? String {
-            UserDefaults.standard.set(uuid, forKey: key)
-            return uuid
-        }
-
-        let newId = UUID().uuidString
-        UserDefaults.standard.set(newId, forKey: key)
-        return newId
+        NSApplication.shared.mainMenu = mainMenu
     }
 
-    private func fetchAndRegisterClaudeVersion() {
-        let claudeProjectsDir = ClaudePaths.projectsDir
+    // MARK: - Menu Bar Backup Status Item
 
-        guard let projectDirs = try? FileManager.default.contentsOfDirectory(
-            at: claudeProjectsDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: .skipsHiddenFiles
-        ) else { return }
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        statusItem = item
+        updateStatusItem()
+    }
 
-        var latestFile: URL?
-        var latestDate: Date?
-
-        for projectDir in projectDirs {
-            guard let files = try? FileManager.default.contentsOfDirectory(
-                at: projectDir,
-                includingPropertiesForKeys: [.contentModificationDateKey],
-                options: .skipsHiddenFiles
-            ) else { continue }
-
-            for file in files where file.pathExtension == "jsonl" && !file.lastPathComponent.hasPrefix("agent-") {
-                if let attrs = try? file.resourceValues(forKeys: [.contentModificationDateKey]),
-                   let modDate = attrs.contentModificationDate {
-                    if latestDate == nil || modDate > latestDate! {
-                        latestDate = modDate
-                        latestFile = file
-                    }
+    private func observeStatusUpdates() {
+        NotificationCenter.default.publisher(for: .vibeNotchSessionsDidUpdate)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                if let sessions = note.userInfo?["sessions"] as? [SessionState] {
+                    self?.latestSessions = sessions
+                    self?.updateStatusItem()
                 }
             }
+            .store(in: &cancellables)
+
+        TodoStore.shared.$items
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateStatusItem()
+            }
+            .store(in: &cancellables)
+
+        FloatingTodoWindowController.shared.$isVisible
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateStatusItem()
+            }
+            .store(in: &cancellables)
+
+        PowerSleepManager.shared.$isHibernating
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.updateStatusItem()
+            }
+            .store(in: &cancellables)
+    }
+
+    @MainActor
+    private func updateStatusItem() {
+        guard let button = statusItem?.button else { return }
+
+        let isHibernating = PowerSleepManager.shared.isHibernating
+        let waiting = latestSessions.filter { $0.phase.isWaitingForApproval }.count
+        let active = latestSessions.filter { $0.phase.isActive }.count
+        let todos = TodoStore.shared.pendingCount
+
+        var parts: [String] = []
+        if isHibernating {
+            parts.append("🌙")
+            if todos > 0 { parts.append("\(todos)") }
+        } else {
+            if waiting > 0 { parts.append("🔔\(waiting)") }
+            if active > 0 { parts.append("🤖\(active)") }
+            if todos > 0 { parts.append("👤\(todos)") }
+            if parts.isEmpty { parts.append("✦") }
+        }
+        button.title = " " + parts.joined(separator: " ")
+
+        let menu = NSMenu()
+        let memMB = String(format: "%.0f MB", PowerSleepManager.currentMemoryFootprintMB())
+        let modeText = isHibernating ? "休眠省电中" : "运行中"
+
+        let summary = NSMenuItem(
+            title: "VibeNotch · \(modeText) · 待办 \(todos) · 内存 \(memMB)",
+            action: nil,
+            keyEquivalent: ""
+        )
+        summary.isEnabled = false
+        menu.addItem(summary)
+        menu.addItem(.separator())
+
+        let toggleItem = NSMenuItem(title: "展开 / 收起灵动岛 (⌥⇧N)", action: #selector(menuToggleNotch), keyEquivalent: "")
+        toggleItem.target = self
+        menu.addItem(toggleItem)
+
+        let floatTitle = FloatingTodoWindowController.shared.isVisible ? "关闭桌面浮窗 (⌥⇧F)" : "打开桌面浮窗 (⌥⇧F)"
+        let floatItem = NSMenuItem(title: floatTitle, action: #selector(menuToggleFloatingWindow), keyEquivalent: "")
+        floatItem.target = self
+        menu.addItem(floatItem)
+
+        let todosItem = NSMenuItem(title: "打开「我的待办」(⌥⇧T)", action: #selector(menuOpenTodos), keyEquivalent: "")
+        todosItem.target = self
+        menu.addItem(todosItem)
+
+        let sleepTitle = isHibernating ? "☀️ 唤醒并打开待办" : "🌙 立即休眠（释放内存 & 省电）"
+        let sleepItem = NSMenuItem(title: sleepTitle, action: #selector(menuToggleSleep), keyEquivalent: "")
+        sleepItem.target = self
+        menu.addItem(sleepItem)
+
+        let settingsItem = NSMenuItem(title: "打开设置（休眠 / 屏幕 / 提示音）", action: #selector(menuOpenSettings), keyEquivalent: "")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "退出 VibeNotch", action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        statusItem?.menu = menu
+    }
+
+    @objc private func menuToggleNotch() {
+        Task { @MainActor in
+            guard let vm = windowController?.viewModel else { return }
+            if vm.status == .opened {
+                vm.notchClose()
+            } else {
+                vm.showTodos()
+            }
+        }
+    }
+
+    @objc private func menuToggleFloatingWindow() {
+        Task { @MainActor in
+            FloatingTodoWindowController.shared.toggle()
+            updateStatusItem()
+        }
+    }
+
+    @objc private func menuToggleSleep() {
+        Task { @MainActor in
+            if PowerSleepManager.shared.isHibernating {
+                PowerSleepManager.shared.wakeIfNeeded()
+                windowController?.viewModel.showTodos()
+            } else {
+                PowerSleepManager.shared.hibernateNow(closeOpenWindows: true)
+            }
+            updateStatusItem()
+        }
+    }
+
+    @objc private func menuOpenTodos() {
+        Task { @MainActor in
+            windowController?.viewModel.showTodos()
+        }
+    }
+
+    @objc private func menuOpenSettings() {
+        Task { @MainActor in
+            guard let vm = windowController?.viewModel else { return }
+            vm.contentType = .menu
+            if vm.status != .opened {
+                vm.notchOpen(reason: .click)
+            }
+        }
+    }
+
+    @objc private func menuQuit() {
+        NSApplication.shared.terminate(nil)
+    }
+
+    // MARK: - Global HotKeys (⌥⇧N toggle notch, ⌥⇧T open todos)
+
+    private func setupGlobalHotKeys() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { (_, event, _) -> OSStatus in
+                var hotKeyID = EventHotKeyID()
+                let status = GetEventParameter(
+                    event,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                if status == noErr {
+                    let triggeredId = hotKeyID.id
+                    Task { @MainActor in
+                        if triggeredId == 1 {
+                            AppDelegate.shared?.menuToggleNotch()
+                        } else if triggeredId == 2 {
+                            AppDelegate.shared?.menuOpenTodos()
+                        } else if triggeredId == 3 {
+                            AppDelegate.shared?.menuToggleFloatingWindow()
+                        }
+                    }
+                }
+                return noErr
+            },
+            1,
+            &eventType,
+            nil,
+            &hotKeyHandlerRef
+        )
+
+        let signature: OSType = 0x564E4D48 // 'VNMH'
+        let mods = UInt32(optionKey | shiftKey)
+
+        // ⌥⇧N -> Toggle Dynamic Island
+        var ref1: EventHotKeyRef?
+        if RegisterEventHotKey(UInt32(kVK_ANSI_N), mods, EventHotKeyID(signature: signature, id: 1), GetApplicationEventTarget(), 0, &ref1) == noErr, let ref1 {
+            hotKeyRefs.append(ref1)
         }
 
-        guard let jsonlFile = latestFile,
-              let handle = FileHandle(forReadingAtPath: jsonlFile.path) else { return }
-        defer { try? handle.close() }
+        // ⌥⇧T -> Open My Todos inside Dynamic Island
+        var ref2: EventHotKeyRef?
+        if RegisterEventHotKey(UInt32(kVK_ANSI_T), mods, EventHotKeyID(signature: signature, id: 2), GetApplicationEventTarget(), 0, &ref2) == noErr, let ref2 {
+            hotKeyRefs.append(ref2)
+        }
 
-        let data = handle.readData(ofLength: 8192)
-        guard let content = String(data: data, encoding: .utf8) else { return }
-
-        for line in content.components(separatedBy: .newlines) where !line.isEmpty {
-            guard let lineData = line.data(using: .utf8),
-                  let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let version = json["version"] as? String else { continue }
-
-            Mixpanel.mainInstance().registerSuperProperties(["claude_code_version": version])
-            Mixpanel.mainInstance().people.set(properties: ["claude_code_version": version])
-            return
+        // ⌥⇧F -> Toggle Desktop Floating Todo Window
+        var ref3: EventHotKeyRef?
+        if RegisterEventHotKey(UInt32(kVK_ANSI_F), mods, EventHotKeyID(signature: signature, id: 3), GetApplicationEventTarget(), 0, &ref3) == noErr, let ref3 {
+            hotKeyRefs.append(ref3)
         }
     }
 
     private func ensureSingleInstance() -> Bool {
-        let bundleID = Bundle.main.bundleIdentifier ?? "com.farouqaldori.ClaudeIsland"
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.vibenotch.multi"
         let runningApps = NSWorkspace.shared.runningApplications.filter {
             $0.bundleIdentifier == bundleID
         }
-
         if runningApps.count > 1 {
-            if let existingApp = runningApps.first(where: { $0.processIdentifier != getpid() }) {
-                existingApp.activate()
+            if let existing = runningApps.first(where: { $0.processIdentifier != getpid() }) {
+                existing.activate()
             }
             return false
         }
-
         return true
     }
 }
