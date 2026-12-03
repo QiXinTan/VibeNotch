@@ -45,6 +45,8 @@ open ~/Applications/VibeNotch.app
 | `⌘Z` / `⇧⌘Z` | 撤回 / 重做待办操作（撤回完成即时停震） |
 | `Esc` | 退出标题编辑或收起当前展开输入框 |
 
-## 开源许可
+## 使用许可
 
-Apache 2.0（详见 [LICENSE.md](LICENSE.md)）
+- 本衍生项目及全部新增/修改部分仅**允许个人免费使用、学习与个人非商业修改**；
+- 未经作者书面许可，**禁止用于任何商业用途、商业分发或企业级部署**；
+- 本项目基于 [farouqaldori/vibe-notch](https://github.com/farouqaldori/vibe-notch) 二次开发，上游原始代码保留原 Apache 2.0 协议与版权声明。完整条款详见 [LICENSE.md](LICENSE.md)。

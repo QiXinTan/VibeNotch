@@ -1,3 +1,42 @@
+# VibeNotch Personal Use License (Derivative Work & Modifications)
+
+Copyright (c) 2026 QiXinTan. All rights reserved.
+
+## Terms for This Derivative Work and Modifications
+
+Permission is hereby granted, free of charge, to any individual ("You") to download,
+build, run, study, and modify this software and associated documentation files
+(the "Derivative Work") strictly for **personal, non-commercial use** only, subject to
+the following conditions:
+
+1. **Personal Use Permitted**: You may use, compile, and customize the Derivative Work
+   for your own personal productivity, study, or research on your personal devices.
+2. **No Commercial Use**: Without prior written permission from the copyright holder
+   (QiXinTan), You may **not** use, copy, modify, package, sell, sublicense, host, or
+   redistribute this Derivative Work (or any part of its modifications) for commercial
+   purposes, commercial products, paid services, or organizational/enterprise deployment.
+3. **Attribution & Notice Preservation**: Any permitted personal redistribution or
+   personal fork must retain this license notice as well as the upstream Apache License
+   2.0 notice below.
+4. **No Warranty**: This software is provided "AS IS", without warranty of any kind,
+   express or implied. In no event shall the authors or copyright holders be liable for
+   any claim, damages, or other liability arising from the use of this software.
+
+---
+
+## Upstream Attribution & License Notice
+
+This project is a modified derivative work based on
+[farouqaldori/vibe-notch](https://github.com/farouqaldori/vibe-notch)
+(Copyright 2025 Farouq Aldori).
+
+In accordance with Section 4 of the Apache License, Version 2.0, the original upstream
+work remains subject to the Apache License, Version 2.0 reproduced in full below, while
+all modifications and the Derivative Work as a whole are governed by the Personal Use
+License terms above.
+
+---
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
