@@ -61,15 +61,26 @@ class NotchPanel: NSPanel {
         acceptsMouseMovedEvents = false
     }
 
+    private var isTrackingInsideMouseDown = false
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     // MARK: - Click-through for areas outside the panel content
 
     override func sendEvent(_ event: NSEvent) {
-        // For mouse events, check if we should pass through
-        if event.type == .leftMouseDown || event.type == .leftMouseUp ||
-           event.type == .rightMouseDown || event.type == .rightMouseUp {
+        let isMouseDown = (event.type == .leftMouseDown || event.type == .rightMouseDown)
+        let isMouseUp = (event.type == .leftMouseUp || event.type == .rightMouseUp)
+
+        // If a mouse-down started inside the panel (e.g., dragging a task card or subtask),
+        // ALWAYS deliver the matching mouse-up to SwiftUI even if cursor strayed outside the panel!
+        if isMouseUp && isTrackingInsideMouseDown {
+            isTrackingInsideMouseDown = false
+            super.sendEvent(event)
+            return
+        }
+
+        if isMouseDown || isMouseUp {
             // Get the location in window coordinates
             let locationInWindow = event.locationInWindow
 
@@ -90,6 +101,7 @@ class NotchPanel: NSPanel {
 
                 // No view wants this event - pass it through to windows behind
                 // by temporarily ignoring mouse events and re-posting
+                isTrackingInsideMouseDown = false
                 let screenLocation = convertPoint(toScreen: locationInWindow)
                 ignoresMouseEvents = true
 
@@ -98,6 +110,10 @@ class NotchPanel: NSPanel {
                     self?.repostMouseEvent(event, at: screenLocation)
                 }
                 return
+            }
+
+            if isMouseDown {
+                isTrackingInsideMouseDown = true
             }
 
             // Clicking inside the opened panel ensures VibeNotch is key so ⌘Z / ⇧⌘Z / Esc work immediately
@@ -111,8 +127,8 @@ class NotchPanel: NSPanel {
     }
 
     private func repostMouseEvent(_ event: NSEvent, at screenLocation: NSPoint) {
-        // Convert to CGEvent coordinate system (Y from top of screen)
-        guard let screen = NSScreen.main else { return }
+        // Convert to CGEvent coordinate system (Y from top of primary screen)
+        guard let screen = NSScreen.screens.first ?? NSScreen.main else { return }
         let screenHeight = screen.frame.height
         let cgPoint = CGPoint(x: screenLocation.x, y: screenHeight - screenLocation.y)
 

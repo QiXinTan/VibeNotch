@@ -19,6 +19,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var cancellables = Set<AnyCancellable>()
     private var latestSessions: [SessionState] = []
+    private var distributedReopenObserver: NSObjectProtocol?
+
+    private static let reopenNotificationName = Notification.Name("com.vibenotch.multi.reopen")
 
     static var shared: AppDelegate?
 
@@ -54,9 +57,46 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         TaskReminderManager.shared.start()
         PowerSleepManager.shared.start()
+        distributedReopenObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.reopenNotificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.wakeAndOpenFromReopen()
+            }
+        }
         if FloatingTodoWindowController.shared.wasOpenOnLastQuit {
             FloatingTodoWindowController.shared.show(activate: false)
         }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        wakeAndOpenFromReopen()
+        return true
+    }
+
+    @MainActor
+    func wakeAndOpenFromReopen() {
+        PowerSleepManager.shared.wakeIfNeeded()
+        EventMonitors.shared.restartMonitorsAfterWake(trackMouseMove: !PowerSleepManager.shared.disableHoverWake)
+        _ = windowManager?.setupNotchWindow()
+
+        if FloatingTodoWindowController.shared.isVisible {
+            FloatingTodoWindowController.shared.show(activate: true)
+        } else if let wc = windowController {
+            wc.viewModel.showTodos()
+            wc.window?.orderFrontRegardless()
+            wc.window?.makeKeyAndOrderFront(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        updateStatusItem()
+    }
+
+    @MainActor
+    func refreshAfterSystemWake() {
+        _ = windowManager?.setupNotchWindow()
+        updateStatusItem()
     }
 
     private func handleScreenChange() {
@@ -64,6 +104,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let obs = distributedReopenObserver {
+            DistributedNotificationCenter.default().removeObserver(obs)
+            distributedReopenObserver = nil
+        }
         PowerSleepManager.shared.stop()
         TaskReminderManager.shared.stop()
         MultiHarnessMonitor.shared.stop()
@@ -326,6 +370,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             $0.bundleIdentifier == bundleID
         }
         if runningApps.count > 1 {
+            DistributedNotificationCenter.default().postNotificationName(
+                Self.reopenNotificationName,
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
             if let existing = runningApps.first(where: { $0.processIdentifier != getpid() }) {
                 existing.activate()
             }

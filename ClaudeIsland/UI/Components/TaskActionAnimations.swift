@@ -824,6 +824,16 @@ final class HoldPressNSView: NSView {
             onShortTap?()
             return
         }
+        // Option+Click on delete button deletes immediately (backed by ⌘Z / 1-click Undo!)
+        if isDeleteAction && event.modifierFlags.contains(.option) {
+            stopTimer()
+            isPressing = false
+            isAutoFinishing = false
+            didTrigger = true
+            TaskHaptics.deleteImpact()
+            onHoldComplete?()
+            return
+        }
         startPointInWindow = event.locationInWindow
         if instantCompleteOnClick {
             stopTimer()
@@ -1093,7 +1103,7 @@ struct HoldToDeleteButton: View {
     let iconName: String
     var iconSize: CGFloat = 10
     var frameSize: CGFloat = 18
-    var holdDuration: TimeInterval = 0.85
+    var holdDuration: TimeInterval = 0.50
     @Binding var progress: CGFloat
     let onShortTap: () -> Void
     let onHoldComplete: () -> Void
@@ -1149,7 +1159,7 @@ struct HoldToDeleteButton: View {
         }
         .frame(width: frameSize, height: frameSize)
         .contentShape(Circle())
-        .help("长按删除")
+        .help("长按删除（⌥+点击可直接删除，支持 ⌘Z 撤回）")
     }
 }
 
@@ -1356,13 +1366,12 @@ final class RowSensorNSView: NSView {
     private var nextTickMediaTime: CFTimeInterval = 0
     private var lastProgressEmitTime: CFTimeInterval = 0
 
-    /// Balanced stillness window (340ms) before progress bar or vibration starts:
-    /// - Longer than every single-click / double-click press so editing stays 100% effortless
-    /// - Snappy enough that intentional long-press feels immediately responsive
-    /// `preEngageMaxDrift = 9.0` tolerates natural Force Touch finger-pad squish while matching `DragGesture(minimumDistance: 9)`.
-    private let startGrace: TimeInterval = 0.34
-    private let preEngageMaxDrift: CGFloat = 9.0
-    private let postEngageMaxDrift: CGFloat = 18.0
+    /// Generous stillness window (480ms) before progress bar or vibration starts:
+    /// - Ensures grabbing & dragging any row (`>= 5pt`) NEVER triggers accidental hold-to-complete vibrations
+    /// - Keeps single-click / double-click editing 100% effortless
+    private let startGrace: TimeInterval = 0.48
+    private let preEngageMaxDrift: CGFloat = 5.5
+    private let postEngageMaxDrift: CGFloat = 11.0
 
     /// Completely transparent to AppKit hit testing so `.onHover`, `DragGesture`, and `.contextMenu` work 100% natively!
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

@@ -46,6 +46,18 @@ class EventMonitors {
         }
     }
 
+    /// Re-arms global event monitors after sleep/lock/reopen so hover and click wake never go stale.
+    func restartMonitorsAfterWake(trackMouseMove: Bool) {
+        mouseDownMonitor?.stop()
+        mouseDownMonitor?.start()
+
+        mouseMoveMonitor?.stop()
+        isMouseMoveActive = trackMouseMove
+        if trackMouseMove {
+            mouseMoveMonitor?.start()
+        }
+    }
+
     deinit {
         mouseMoveMonitor?.stop()
         mouseDownMonitor?.stop()

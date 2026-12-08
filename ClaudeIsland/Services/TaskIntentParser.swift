@@ -19,6 +19,21 @@ struct ParsedTaskPlan: Equatable {
     let mainTitle: String
     let steps: [ParsedSubstepDraft]
     let primaryKind: StepRelation
+    /// True when explicit workflow symbols (`->`, `→`, `=>`, `||`, `Parent: A + B`) were typed;
+    /// false when soft natural-language conjunctions (`，然后`, `，同时`) were detected (offered as 1-click suggestion, never forced on plain Enter).
+    let isExplicitSyntax: Bool
+
+    init(
+        mainTitle: String,
+        steps: [ParsedSubstepDraft],
+        primaryKind: StepRelation,
+        isExplicitSyntax: Bool = true
+    ) {
+        self.mainTitle = mainTitle
+        self.steps = steps
+        self.primaryKind = primaryKind
+        self.isExplicitSyntax = isExplicitSyntax
+    }
 
     var isMultiStep: Bool { !steps.isEmpty }
     var totalCount: Int { 1 + steps.count }
@@ -27,34 +42,45 @@ struct ParsedTaskPlan: Equatable {
 struct ParsedChildPlan: Equatable {
     let steps: [ParsedSubstepDraft]
     let detectedRelation: StepRelation?
+    let isExplicitSyntax: Bool
+
+    init(steps: [ParsedSubstepDraft], detectedRelation: StepRelation?, isExplicitSyntax: Bool = false) {
+        self.steps = steps
+        self.detectedRelation = detectedRelation
+        self.isExplicitSyntax = isExplicitSyntax
+    }
 
     var isMultiStep: Bool { steps.count > 1 }
 }
 
 enum TaskIntentParser {
-    // Explicit arrow/chain delimiters
-    private static let serialSplitRegex = try! NSRegularExpression(
-        pattern: #"(?:\s*(?:->|→|=>)\s*|[，,；;]\s*(?:然后再|然后|接着再|接着|之后再|之后|完成后再|完成后|下一步|再接着)\s*|\s+(?:然后再|然后|接着再|接着|之后再|之后|下一步)\s*)"#,
+    // Explicit arrow/chain delimiters (unambiguous user intent -> auto-splits cleanly)
+    private static let explicitSerialRegex = try! NSRegularExpression(
+        pattern: #"\s*(?:->|→|=>)\s*"#,
         options: []
     )
 
-    // Parallel splitters: "||", single "+" (excluding "++"), "&", spaced " / ", or Chinese parallel conjunctions
+    // Combined serial regex (explicit arrows OR comma/semicolon-separated Chinese serial connectors)
+    private static let serialSplitRegex = try! NSRegularExpression(
+        pattern: #"(?:\s*(?:->|→|=>)\s*|[，,；;]\s*(?:然后再|然后|接着再|接着|之后再|完成后再|完成后|下一步|再接着)\s*)"#,
+        options: []
+    )
+
+    // Explicit parallel operator: "||"
+    private static let explicitParallelRegex = try! NSRegularExpression(
+        pattern: #"\s*\|\|\s*"#,
+        options: []
+    )
+
+    // Parallel splitters: "||", spaced " + " (never matches "Foo+Bar" or "C++"), spaced " & ", or punctuated Chinese parallel conjunctions
     private static let parallelSplitRegex = try! NSRegularExpression(
-        pattern: #"(?:\s*\|\|\s*|\s*(?<!\+)\+(?!\+)\s*|\s*&\s*|\s+/\s+|[，,；;]\s*(?:同时|并行|同步|顺便)\s*|\s+(?:同时|并行|同步)\s*)"#,
+        pattern: #"(?:\s*\|\|\s*|\s+\+\s+|\s+&\s+|[，,；;]\s*(?:同时|并行|同步)\s*)"#,
         options: []
     )
 
     // Leading shorthand markers to strip from single-step child titles
     private static let serialLeadingPrefixes = ["->", "→", "=>", ">"]
-    private static let parallelLeadingPrefixes = ["||", "∥", "+", "&"]
-
-    // Live single-step intent cues inside a child composer
-    private static let serialCueKeywords = [
-        "然后", "接着", "之后", "完后", "完再", "完成后", "下一步", "最后"
-    ]
-    private static let parallelCueKeywords = [
-        "同时", "并行", "同步", "顺便", "一起", "另外"
-    ]
+    private static let parallelLeadingPrefixes = ["||", "∥", "+ ", "& "]
 
     /// Parses text entered in the main Quick-Add composer (or an existing main task title)
     /// into a structured main task + serial/parallel steps when clear connectors are present.
@@ -74,6 +100,9 @@ enum TaskIntentParser {
         if let parentSplit = parseParentWithParallelChildren(text) {
             return parentSplit
         }
+
+        let hasExplicitSerial = hasRegexMatch(text, using: explicitSerialRegex)
+        let hasExplicitParallel = hasRegexMatch(text, using: explicitParallelRegex)
 
         // 2. Check serial stages first (each stage may itself contain parallel items)
         let serialStages = split(text, using: serialSplitRegex)
@@ -101,7 +130,12 @@ enum TaskIntentParser {
             }
 
             if !mainTitle.isEmpty && !steps.isEmpty {
-                return ParsedTaskPlan(mainTitle: mainTitle, steps: steps, primaryKind: .serial)
+                return ParsedTaskPlan(
+                    mainTitle: mainTitle,
+                    steps: steps,
+                    primaryKind: .serial,
+                    isExplicitSyntax: hasExplicitSerial
+                )
             }
         }
 
@@ -112,32 +146,45 @@ enum TaskIntentParser {
             let steps = parallelParts.dropFirst().map {
                 ParsedSubstepDraft(title: $0, relation: .parallel)
             }
-            return ParsedTaskPlan(mainTitle: mainTitle, steps: steps, primaryKind: .parallel)
+            return ParsedTaskPlan(
+                mainTitle: mainTitle,
+                steps: steps,
+                primaryKind: .parallel,
+                isExplicitSyntax: hasExplicitParallel
+            )
         }
 
         return nil
     }
 
     /// Parses live input inside a main task's child-step composer.
-    /// Supports both multi-step splits ("A + B", "A，然后B") and single-step intent detection.
+    /// Supports both multi-step splits ("A + B", "A -> B") and leading shorthand detection.
     static func parseChildInput(_ raw: String, fallbackRelation: StepRelation) -> ParsedChildPlan {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return ParsedChildPlan(steps: [], detectedRelation: nil)
+            return ParsedChildPlan(steps: [], detectedRelation: nil, isExplicitSyntax: false)
         }
+
+        let hasExplicitSerial = hasRegexMatch(trimmed, using: explicitSerialRegex)
+        let hasExplicitParallel = hasRegexMatch(trimmed, using: explicitParallelRegex)
 
         // Multi-step serial chain inside child composer
         let serialStages = split(trimmed, using: serialSplitRegex)
         if serialStages.count >= 2 {
             var steps: [ParsedSubstepDraft] = []
-            for stage in serialStages {
+            for (idx, stage) in serialStages.enumerated() {
                 let parallelParts = split(stage, using: parallelSplitRegex)
-                steps.append(ParsedSubstepDraft(title: stripLeadingMarker(parallelParts[0]), relation: .serial))
+                let firstRelation: StepRelation = (idx == 0) ? fallbackRelation : .serial
+                steps.append(ParsedSubstepDraft(title: stripLeadingMarker(parallelParts[0]), relation: firstRelation))
                 for p in parallelParts.dropFirst() {
                     steps.append(ParsedSubstepDraft(title: stripLeadingMarker(p), relation: .parallel))
                 }
             }
-            return ParsedChildPlan(steps: steps, detectedRelation: .serial)
+            return ParsedChildPlan(
+                steps: steps,
+                detectedRelation: .serial,
+                isExplicitSyntax: hasExplicitSerial
+            )
         }
 
         // Multi-step parallel batch inside child composer
@@ -146,20 +193,26 @@ enum TaskIntentParser {
             let steps = parallelParts.map {
                 ParsedSubstepDraft(title: stripLeadingMarker($0), relation: .parallel)
             }
-            return ParsedChildPlan(steps: steps, detectedRelation: .parallel)
+            return ParsedChildPlan(
+                steps: steps,
+                detectedRelation: .parallel,
+                isExplicitSyntax: hasExplicitParallel
+            )
         }
 
-        // Single step: detect intent from leading shorthand or natural language cues
+        // Single step: detect intent ONLY from explicit leading shorthand markers (`->`, `||`, etc.)
         let detected = detectSingleStepIntent(trimmed)
         let cleaned = stripLeadingMarker(trimmed)
         let finalTitle = cleaned.isEmpty ? trimmed : cleaned
         return ParsedChildPlan(
             steps: [ParsedSubstepDraft(title: finalTitle, relation: detected ?? fallbackRelation)],
-            detectedRelation: detected
+            detectedRelation: detected,
+            isExplicitSyntax: detected != nil
         )
     }
 
-    /// Lightweight live intent detector for single-step child typing (used to smoothly slide composer indent).
+    /// Lightweight live intent detector for single-step child typing:
+    /// Only triggers on explicit leading prefixes (`->`, `→`, `||`, `∥`) so normal Chinese prose never flips mode mid-sentence!
     static func detectSingleStepIntent(_ raw: String) -> StepRelation? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -170,23 +223,15 @@ enum TaskIntentParser {
         for prefix in serialLeadingPrefixes where trimmed.hasPrefix(prefix) {
             return .serial
         }
-
-        // Check explicit parallel cues first when at start or clear keyword
-        for cue in parallelCueKeywords {
-            if trimmed.hasPrefix(cue) || trimmed.contains(cue) {
-                return .parallel
-            }
-        }
-        for cue in serialCueKeywords {
-            if trimmed.hasPrefix(cue) || trimmed.contains(cue) {
-                return .serial
-            }
-        }
-
         return nil
     }
 
     // MARK: - Helpers
+
+    private static func hasRegexMatch(_ text: String, using regex: NSRegularExpression) -> Bool {
+        let ns = text as NSString
+        return regex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)) != nil
+    }
 
     private static func parseParentWithParallelChildren(_ text: String) -> ParsedTaskPlan? {
         // Match first ":" or "：" separating a parent title from parallel subtasks
@@ -197,12 +242,12 @@ enum TaskIntentParser {
         let rhs = String(text[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard parent.count >= 2, !rhs.isEmpty else { return nil }
 
-        // Require explicit parallel delimiter on RHS so normal descriptions like "5000题：变难/变容易" don't false-trigger
+        // Require explicit parallel delimiter on RHS so normal descriptions like "主题：方案A/方案B" don't false-trigger
         let rhsParts = split(rhs, using: parallelSplitRegex)
         guard rhsParts.count >= 2 else { return nil }
 
         let steps = rhsParts.map { ParsedSubstepDraft(title: $0, relation: .parallel) }
-        return ParsedTaskPlan(mainTitle: parent, steps: steps, primaryKind: .parallel)
+        return ParsedTaskPlan(mainTitle: parent, steps: steps, primaryKind: .parallel, isExplicitSyntax: true)
     }
 
     private static func split(_ text: String, using regex: NSRegularExpression) -> [String] {

@@ -84,7 +84,34 @@ final class PowerSleepManager: ObservableObject {
                 self?.hibernateNow(closeOpenWindows: false)
             }
         }
-        workspaceObservers = [sleepObs, resignObs]
+        let screenWakeObs = nc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleSystemWake()
+            }
+        }
+        let systemWakeObs = nc.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleSystemWake()
+            }
+        }
+        let sessionActiveObs = nc.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleSystemWake()
+            }
+        }
+        workspaceObservers = [sleepObs, resignObs, screenWakeObs, systemWakeObs, sessionActiveObs]
 
         syncMouseMoveMonitor()
         scheduleAutoSleepIfIdle()
@@ -129,6 +156,15 @@ final class PowerSleepManager: ObservableObject {
     }
 
     // MARK: - Sleep & Wake Transitions
+
+    /// Automatically restores hover/click responsiveness when display wakes or Mac unlocks
+    func handleSystemWake() {
+        isDeepHibernating = false
+        isHibernating = false
+        EventMonitors.shared.restartMonitorsAfterWake(trackMouseMove: !disableHoverWake)
+        AppDelegate.shared?.refreshAfterSystemWake()
+        scheduleAutoSleepIfIdle()
+    }
 
     func wakeIfNeeded() {
         autoSleepWork?.cancel()

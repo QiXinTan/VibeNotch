@@ -321,25 +321,17 @@ final class TaskReminderManager: ObservableObject {
     func completeAlert(_ alert: FiredReminderAlert) {
         let store = TodoStore.shared
         if let item = store.items.first(where: { $0.id == alert.itemId }) {
-            let isPromoting: Bool
             let isThreadFinal: Bool
             let isPinned: Bool
-            if let subId = alert.subtaskId {
-                let sIdx = item.subtasks.firstIndex(where: { $0.id == subId })
-                let hasChild = sIdx.map { idx in
-                    idx + 1 < item.subtasks.count && item.subtasks[idx + 1].indentLevel > item.subtasks[idx].indentLevel
-                } ?? false
-                isPromoting = hasChild
+            if alert.subtaskId != nil {
                 isThreadFinal = false
                 isPinned = false
             } else {
-                let hasUncompletedSub = item.subtasks.contains(where: { !$0.isCompleted })
-                isPromoting = hasUncompletedSub
-                isThreadFinal = !hasUncompletedSub && !item.subtasks.isEmpty
+                isThreadFinal = !item.subtasks.isEmpty
                 isPinned = item.isPinned
             }
             let reward = TaskRewardEngine.shared.recordCompletion(
-                isPromotingNext: isPromoting,
+                isPromotingNext: false,
                 isThreadFinalClear: isThreadFinal,
                 isPinned: isPinned,
                 isProjectCleared: false

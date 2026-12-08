@@ -27,23 +27,32 @@ enum StepRelation: String, Codable, CaseIterable, Sendable {
 }
 
 struct PersonalSubtask: Codable, Identifiable, Equatable, Sendable {
+    static let maxIndentLevel = 6
+
     let id: String
     var title: String
+    var notes: String
     var isCompleted: Bool
     var harness: AgentHarness?
     var relation: StepRelation
+    /// `0` = 主任务 under this 标题 (no 串/并行 tag); `1...maxIndentLevel` = 自动缩进的小任务 / 子任务 (with ∥并行 / ↳串行)
     var indentLevel: Int
     var reminderAt: Date?
     var reminderFired: Bool
 
+    var isIndentedSubtask: Bool {
+        indentLevel >= 1
+    }
+
     enum CodingKeys: String, CodingKey {
-        case id, title, isCompleted, harness, relation, indentLevel
+        case id, title, notes, isCompleted, harness, relation, indentLevel
         case reminderAt, reminderFired
     }
 
     init(
         id: String = UUID().uuidString,
         title: String,
+        notes: String = "",
         isCompleted: Bool = false,
         harness: AgentHarness? = nil,
         relation: StepRelation = .serial,
@@ -53,10 +62,11 @@ struct PersonalSubtask: Codable, Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.title = title
+        self.notes = notes
         self.isCompleted = isCompleted
         self.harness = harness
         self.relation = relation
-        self.indentLevel = max(0, min(indentLevel ?? (relation == .serial ? 1 : 0), 4))
+        self.indentLevel = max(0, min(indentLevel ?? (relation == .serial ? 1 : 0), Self.maxIndentLevel))
         self.reminderAt = reminderAt
         self.reminderFired = reminderFired
     }
@@ -65,11 +75,12 @@ struct PersonalSubtask: Codable, Identifiable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try c.decode(String.self, forKey: .id)
         self.title = try c.decode(String.self, forKey: .title)
+        self.notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
         self.isCompleted = try c.decodeIfPresent(Bool.self, forKey: .isCompleted) ?? false
         self.harness = try c.decodeIfPresent(AgentHarness.self, forKey: .harness)
         self.relation = try c.decodeIfPresent(StepRelation.self, forKey: .relation) ?? .serial
         let defaultLevel = self.relation == .serial ? 1 : 0
-        self.indentLevel = max(0, min(try c.decodeIfPresent(Int.self, forKey: .indentLevel) ?? defaultLevel, 4))
+        self.indentLevel = max(0, min(try c.decodeIfPresent(Int.self, forKey: .indentLevel) ?? defaultLevel, Self.maxIndentLevel))
         self.reminderAt = try c.decodeIfPresent(Date.self, forKey: .reminderAt)
         self.reminderFired = try c.decodeIfPresent(Bool.self, forKey: .reminderFired) ?? false
     }
@@ -78,6 +89,7 @@ struct PersonalSubtask: Codable, Identifiable, Equatable, Sendable {
 private struct LegacySubtaskProbe: Decodable {
     let id: String
     let title: String
+    let notes: String?
     let isCompleted: Bool?
     let harness: AgentHarness?
     let relation: StepRelation?
@@ -153,17 +165,18 @@ struct PersonalTodoItem: Codable, Identifiable, Equatable, Sendable {
                 let rel = p.relation ?? .serial
                 let level: Int
                 if let explicit = p.indentLevel {
-                    level = max(0, min(explicit, 4))
+                    level = max(0, min(explicit, PersonalSubtask.maxIndentLevel))
                     serialLevel = level
                 } else {
                     if rel == .serial {
-                        serialLevel = min(serialLevel + 1, 4)
+                        serialLevel = min(serialLevel + 1, PersonalSubtask.maxIndentLevel)
                     }
                     level = serialLevel
                 }
                 return PersonalSubtask(
                     id: p.id,
                     title: p.title,
+                    notes: p.notes ?? "",
                     isCompleted: p.isCompleted ?? false,
                     harness: p.harness,
                     relation: rel,

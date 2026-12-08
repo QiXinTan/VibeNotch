@@ -8,12 +8,14 @@ echo "==> Building VibeNotch (Multi-Harness Fork of farouqaldori/vibe-notch)..."
 swift build -c release
 
 BUILD_DIR="$ROOT_DIR/.build/release"
-APP_BUNDLE="$ROOT_DIR/dist/VibeNotch.app"
+STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vibenotch-build.XXXXXX")"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+APP_BUNDLE="$STAGE_DIR/VibeNotch.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 
-rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 cp "$BUILD_DIR/VibeNotch" "$MACOS_DIR/VibeNotch"
@@ -22,8 +24,7 @@ chmod +x "$RES_DIR/claude-island-state.py"
 
 # Build AppIcon.icns from upstream AppIcon.appiconset PNGs if present
 APPICON_SRC="$ROOT_DIR/ClaudeIsland/Assets.xcassets/AppIcon.appiconset"
-ICONSET_DIR="$ROOT_DIR/dist/AppIcon.iconset"
-rm -rf "$ICONSET_DIR"
+ICONSET_DIR="$STAGE_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
 if [ -d "$APPICON_SRC" ] && command -v iconutil >/dev/null 2>&1; then
   [ -f "$APPICON_SRC/icon_16x16.png" ] && cp "$APPICON_SRC/icon_16x16.png" "$ICONSET_DIR/icon_16x16.png"
@@ -75,10 +76,20 @@ PLIST
 echo "==> Ad-hoc signing VibeNotch.app..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 
-echo "==> Installing to ~/Applications/VibeNotch.app..."
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+LEGACY_DIST_APP="$ROOT_DIR/dist/VibeNotch.app"
+if [ -e "$LEGACY_DIST_APP" ]; then
+  echo "==> Removing legacy duplicate bundle at $LEGACY_DIST_APP..."
+  [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$LEGACY_DIST_APP" >/dev/null 2>&1 || true
+  rm -rf "$LEGACY_DIST_APP"
+fi
+
+echo "==> Installing single canonical copy to ~/Applications/VibeNotch.app..."
 mkdir -p "$HOME/Applications"
 rm -rf "$HOME/Applications/VibeNotch.app"
-cp -R "$APP_BUNDLE" "$HOME/Applications/VibeNotch.app"
+mv "$APP_BUNDLE" "$HOME/Applications/VibeNotch.app"
+xattr -dr com.apple.quarantine "$HOME/Applications/VibeNotch.app" 2>/dev/null || true
+[ -x "$LSREGISTER" ] && "$LSREGISTER" -f "$HOME/Applications/VibeNotch.app" >/dev/null 2>&1 || true
 
 echo ""
 echo "✅ VibeNotch (Multi-Harness: AGY + Codex + CC + My Todos) built & installed!"

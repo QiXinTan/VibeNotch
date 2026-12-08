@@ -267,66 +267,15 @@ final class TodoStore: ObservableObject {
         )
     }
 
+    /// 最上面的卡片顶行即「标题」：只有标题本身完成时，整张标题卡片才进入「已完成」（内部主任务/小任务仅在卡片内打勾，绝不篡改标题或拆散归档！）
     func toggleCompleted(_ item: PersonalTodoItem) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
         let willComplete = !items[idx].isCompleted
-
-        // If completing an active main task (gray circle) that STILL has ANY uncompleted task in the thread
-        // (whether serial child OR parallel sibling!):
-        // archive ONLY the finished main task and promote the first uncompleted task up to become the new main task!
-        if willComplete,
-           let nextIdx = items[idx].subtasks.firstIndex(where: { !$0.isCompleted }) {
-            recordUndo(label: "完成任务", wasCompletion: true)
-            let now = Date()
-            let finishedMain = items[idx]
-            let nextStep = finishedMain.subtasks[nextIdx]
-            let promotedLevel = nextStep.indentLevel
-
-            let archivedStep = PersonalTodoItem(
-                projectName: finishedMain.projectName,
-                projectPath: finishedMain.projectPath,
-                title: finishedMain.title,
-                notes: "",
-                sourceHarness: finishedMain.sourceHarness,
-                isPinned: false,
-                isCompleted: true,
-                subtasks: [],
-                createdAt: finishedMain.createdAt,
-                completedAt: now
-            )
-
-            items[idx].title = nextStep.title
-            items[idx].reminderAt = nextStep.reminderAt
-            items[idx].reminderFired = nextStep.reminderFired
-            if let stepHarness = nextStep.harness {
-                items[idx].sourceHarness = stepHarness
-            }
-            items[idx].subtasks.remove(at: nextIdx)
-
-            // If promoted task was indented (serial child at level >= 1), shift its contiguous continuation left by 1 level.
-            // If promoted task was parallel at level 0, keep its level-1 children at level 1
-            // right beneath the new main task and keep remaining level-0 parallel siblings at level 0!
-            if promotedLevel >= 1 {
-                var k = nextIdx
-                while k < items[idx].subtasks.count && items[idx].subtasks[k].indentLevel >= promotedLevel {
-                    items[idx].subtasks[k].indentLevel = max(0, items[idx].subtasks[k].indentLevel - 1)
-                    let prevLevel = (k == 0) ? 0 : items[idx].subtasks[k - 1].indentLevel
-                    items[idx].subtasks[k].relation = (items[idx].subtasks[k].indentLevel > prevLevel) ? .serial : .parallel
-                    k += 1
-                }
-            }
-
-            items.append(archivedStep)
-            TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: nil)
-            save()
-            return
-        }
-
-        recordUndo(label: willComplete ? "完成任务" : "取消完成", wasCompletion: willComplete)
+        recordUndo(label: willComplete ? "完成标题" : "取消完成", wasCompletion: willComplete)
         items[idx].isCompleted.toggle()
         items[idx].completedAt = items[idx].isCompleted ? Date() : nil
         if willComplete {
-            TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: nil)
+            TaskReminderManager.shared.dismissAllAlerts(forItemId: item.id)
         } else {
             TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: false)
         }
@@ -437,11 +386,11 @@ final class TodoStore: ObservableObject {
     }
 
     func updateNotes(_ item: PersonalTodoItem, notes: String) {
-        let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : notes
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
-        if items[idx].notes != trimmed {
-            recordUndo(label: "修改备注", coalesceNotes: true)
-            items[idx].notes = trimmed
+        if items[idx].notes != normalized {
+            recordUndo(label: "修改主题备注", coalesceNotes: true)
+            items[idx].notes = normalized
             save()
         }
     }
@@ -503,87 +452,103 @@ final class TodoStore: ObservableObject {
         save()
     }
 
-    // MARK: - Linked Steps (Insert Serial / Parallel After ANY Task)
+    // MARK: - 3-Tier Hierarchy: 标题 -> 题目下的主任务 (level 0, 默认放最后) -> 串/并行小任务 (level >= 1, 自动缩进)
 
-    @discardableResult
-    func addSubtask(
-        to item: PersonalTodoItem,
-        title: String,
-        harness: AgentHarness? = nil,
-        relation: StepRelation = .serial,
-        afterStepId: String? = nil,
-        insertAtTop: Bool = false
-    ) -> String? {
-        return addSubtasks(
-            to: item,
-            drafts: [ParsedSubstepDraft(title: title, relation: relation)],
-            harness: harness,
-            afterStepId: afterStepId,
-            insertAtTop: insertAtTop
-        )
+    private func subtreeEndIndex(at startIdx: Int, in steps: [PersonalSubtask]) -> Int {
+        guard startIdx >= 0 && startIdx < steps.count else { return startIdx }
+        let baseLevel = steps[startIdx].indentLevel
+        var end = startIdx
+        while end + 1 < steps.count && steps[end + 1].indentLevel > baseLevel {
+            end += 1
+        }
+        return end
     }
 
+    /// 标题下添加主任务：默认排在当前标题所有任务的最后一个（`indentLevel = 0`，不带串/并行标签）
     @discardableResult
-    func addSubtasks(
+    func addMainTasksUnderTitle(
         to item: PersonalTodoItem,
+        titles: [String],
+        harness: AgentHarness? = nil,
+        afterMainStepId: String? = nil,
+        shouldRecordUndo: Bool = true
+    ) -> String? {
+        guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return nil }
+        let newSteps: [PersonalSubtask] = titles.compactMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return PersonalSubtask(
+                title: trimmed,
+                isCompleted: false,
+                harness: harness,
+                relation: .parallel,
+                indentLevel: 0
+            )
+        }
+        guard !newSteps.isEmpty else { return nil }
+
+        let insertPos: Int
+        if let sibId = afterMainStepId,
+           let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == sibId }) {
+            insertPos = subtreeEndIndex(at: sIdx, in: items[idx].subtasks) + 1
+        } else {
+            insertPos = items[idx].subtasks.count
+        }
+
+        if shouldRecordUndo {
+            recordUndo(label: "添加主任务")
+        }
+        items[idx].subtasks.insert(contentsOf: newSteps, at: insertPos)
+        save()
+        return newSteps.last?.id
+    }
+
+    /// 主任务或任意子任务下添加「并行 / 串行」小任务：自动缩进（`parent.indentLevel + 1`），排在该父任务子树末尾！
+    @discardableResult
+    func addIndentedChildSubtasks(
+        to item: PersonalTodoItem,
+        parentStepId: String?,
+        afterSiblingStepId: String? = nil,
+        explicitLevel: Int? = nil,
         drafts: [ParsedSubstepDraft],
         harness: AgentHarness? = nil,
-        afterStepId: String? = nil,
-        insertAtTop: Bool = false,
         shouldRecordUndo: Bool = true
     ) -> String? {
         guard !drafts.isEmpty, let idx = items.firstIndex(where: { $0.id == item.id }) else { return nil }
+        let steps = items[idx].subtasks
 
         let insertPos: Int
-        let anchorLevel: Int
-        if let stepId = afterStepId,
-           let aIdx = items[idx].subtasks.firstIndex(where: { $0.id == stepId }) {
-            insertPos = aIdx + 1
-            anchorLevel = items[idx].subtasks[aIdx].indentLevel
-        } else if insertAtTop {
-            insertPos = 0
-            anchorLevel = 0
+        let childLevel: Int
+        if let sibId = afterSiblingStepId,
+           let sibIdx = steps.firstIndex(where: { $0.id == sibId }) {
+            childLevel = max(1, min(explicitLevel ?? steps[sibIdx].indentLevel, PersonalSubtask.maxIndentLevel))
+            insertPos = subtreeEndIndex(at: sibIdx, in: steps) + 1
+        } else if let pId = parentStepId,
+                  let pIdx = steps.firstIndex(where: { $0.id == pId }) {
+            let parentLevel = steps[pIdx].indentLevel
+            childLevel = min(parentLevel + 1, PersonalSubtask.maxIndentLevel)
+            insertPos = subtreeEndIndex(at: pIdx, in: steps) + 1
         } else {
-            insertPos = items[idx].subtasks.count
-            anchorLevel = items[idx].subtasks.last?.indentLevel ?? 0
+            childLevel = max(1, min(explicitLevel ?? 1, PersonalSubtask.maxIndentLevel))
+            insertPos = steps.count
         }
 
-        var currentLevel = anchorLevel
-        var serialStepsInserted = 0
-        var newSteps: [PersonalSubtask] = []
-
-        for draft in drafts {
+        let newSteps: [PersonalSubtask] = drafts.compactMap { draft in
             let trimmed = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if draft.relation == .serial {
-                currentLevel = min(currentLevel + 1, 4)
-                serialStepsInserted += 1
-            }
-            newSteps.append(
-                PersonalSubtask(
-                    title: trimmed,
-                    isCompleted: false,
-                    harness: harness,
-                    relation: draft.relation,
-                    indentLevel: currentLevel
-                )
+            guard !trimmed.isEmpty else { return nil }
+            return PersonalSubtask(
+                title: trimmed,
+                isCompleted: false,
+                harness: harness,
+                relation: draft.relation,
+                indentLevel: childLevel
             )
         }
         guard !newSteps.isEmpty else { return nil }
 
         if shouldRecordUndo {
-            recordUndo(label: "添加子任务")
+            recordUndo(label: "添加\(newSteps[0].relation.label)小任务")
         }
-
-        // If serial step(s) were inserted mid-list, shift only the contiguous deeper continuation right
-        if serialStepsInserted > 0 && insertPos < items[idx].subtasks.count {
-            var k = insertPos
-            while k < items[idx].subtasks.count && items[idx].subtasks[k].indentLevel > anchorLevel {
-                items[idx].subtasks[k].indentLevel = min(items[idx].subtasks[k].indentLevel + serialStepsInserted, 4)
-                k += 1
-            }
-        }
-
         items[idx].subtasks.insert(contentsOf: newSteps, at: insertPos)
         save()
         return newSteps.last?.id
@@ -593,122 +558,272 @@ final class TodoStore: ObservableObject {
         guard plan.isMultiStep, let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
         recordUndo(label: "智能拆分")
         items[idx].title = plan.mainTitle
-        _ = addSubtasks(to: items[idx], drafts: plan.steps, harness: nil, afterStepId: nil, insertAtTop: true, shouldRecordUndo: false)
+        _ = addIndentedChildSubtasks(
+            to: items[idx],
+            parentStepId: nil,
+            explicitLevel: 1,
+            drafts: plan.steps,
+            harness: nil,
+            shouldRecordUndo: false
+        )
+    }
+
+    func setSubtaskRelation(in item: PersonalTodoItem, subtaskId: String, relation: StepRelation) {
+        guard let idx = items.firstIndex(where: { $0.id == item.id }),
+              let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }) else { return }
+        let wasMainTask = items[idx].subtasks[sIdx].indentLevel == 0
+        guard items[idx].subtasks[sIdx].relation != relation || wasMainTask else { return }
+        recordUndo(label: relation == .serial ? "设为串行小任务" : "设为并行小任务")
+        items[idx].subtasks[sIdx].relation = relation
+        if wasMainTask {
+            // Turning a level-0 task into serial/parallel auto-indents it under the preceding task!
+            let prevLevel = (sIdx == 0) ? 0 : items[idx].subtasks[sIdx - 1].indentLevel
+            items[idx].subtasks[sIdx].indentLevel = max(1, min(prevLevel + 1, PersonalSubtask.maxIndentLevel))
+        }
+        save()
     }
 
     func toggleSubtaskRelation(in item: PersonalTodoItem, subtaskId: String) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }),
               let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }) else { return }
-        let prevLevel = (sIdx == 0) ? 0 : items[idx].subtasks[sIdx - 1].indentLevel
-        let oldLevel = items[idx].subtasks[sIdx].indentLevel
-        let delta: Int
-        if oldLevel > prevLevel {
-            delta = prevLevel - oldLevel
-        } else {
-            delta = min(prevLevel + 1, 4) - oldLevel
-        }
-        guard delta != 0 else { return }
-        adjustSubtaskIndent(in: item, subtaskId: subtaskId, delta: delta)
+        let nextRelation: StepRelation = (items[idx].subtasks[sIdx].relation == .serial) ? .parallel : .serial
+        setSubtaskRelation(in: item, subtaskId: subtaskId, relation: nextRelation)
     }
 
-    func adjustSubtaskIndent(in item: PersonalTodoItem, subtaskId: String, delta: Int) {
-        guard let idx = items.firstIndex(where: { $0.id == item.id }),
-              let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }) else { return }
-        let prevLevel = (sIdx == 0) ? 0 : items[idx].subtasks[sIdx - 1].indentLevel
-        let maxLevel = min(prevLevel + 1, 4)
-        let oldLevel = items[idx].subtasks[sIdx].indentLevel
-        let nextLevel = max(0, min(oldLevel + delta, maxLevel))
-        let appliedDelta = nextLevel - oldLevel
-        guard appliedDelta != 0 else { return }
+    /// Indents (`delta > 0`) or outdents (`delta < 0`) a task (along with its entire subtree!).
+    func adjustSubtaskIndent(in item: PersonalTodoItem, subtaskId: String, delta: Int, preferredRelation: StepRelation? = nil) {
+        guard delta != 0 else { return }
+        moveSubtaskSubtree(
+            in: item,
+            subtaskId: subtaskId,
+            beforeOrAfterTargetId: nil,
+            moveDownPastTarget: false,
+            indentDelta: delta,
+            relationOverride: preferredRelation
+        )
+    }
 
-        recordUndo(label: "调整层级")
-        items[idx].subtasks[sIdx].indentLevel = nextLevel
-        items[idx].subtasks[sIdx].relation = (nextLevel > prevLevel) ? .serial : .parallel
+    // MARK: - Tree Ownership & Subtree Drag Operations
 
-        // Carry this step's entire folder subtree along with the indentation change (Python block semantics)
-        var k = sIdx + 1
-        while k < items[idx].subtasks.count && items[idx].subtasks[k].indentLevel > oldLevel {
-            let shifted = max(0, min(items[idx].subtasks[k].indentLevel + appliedDelta, 4))
-            items[idx].subtasks[k].indentLevel = shifted
-            let pLevel = items[idx].subtasks[k - 1].indentLevel
-            items[idx].subtasks[k].relation = (shifted > pLevel) ? .serial : .parallel
-            k += 1
+    /// Drops Task Y onto Task X inside the same 标题卡片 -> auto-indents Y (`X.indentLevel + 1`) at the end of X's children as ∥并行 or ↳串行!
+    func nestSubtaskUnderParent(
+        in item: PersonalTodoItem,
+        draggedStepId: String,
+        targetParentStepId: String,
+        relation: StepRelation
+    ) {
+        guard draggedStepId != targetParentStepId,
+              let idx = items.firstIndex(where: { $0.id == item.id }),
+              let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == draggedStepId }),
+              let initialTargetIdx = items[idx].subtasks.firstIndex(where: { $0.id == targetParentStepId }) else { return }
+
+        let endIdx = subtreeEndIndex(at: sIdx, in: items[idx].subtasks)
+        // Prevent nesting a parent task inside one of its own descendants
+        guard !(initialTargetIdx >= sIdx && initialTargetIdx <= endIdx) else { return }
+
+        recordUndo(label: "缩进为\(relation.label)小任务")
+
+        let extracted = Array(items[idx].subtasks[sIdx...endIdx])
+        let baseOldLevel = extracted[0].indentLevel
+        items[idx].subtasks.removeSubrange(sIdx...endIdx)
+
+        guard let newParentIdx = items[idx].subtasks.firstIndex(where: { $0.id == targetParentStepId }) else {
+            items[idx].subtasks.insert(contentsOf: extracted, at: min(sIdx, items[idx].subtasks.count))
+            return
         }
+
+        let parentLevel = items[idx].subtasks[newParentIdx].indentLevel
+        let newHeadLevel = min(parentLevel + 1, PersonalSubtask.maxIndentLevel)
+        let insertPos = subtreeEndIndex(at: newParentIdx, in: items[idx].subtasks) + 1
+
+        let shifted = extracted.enumerated().map { offset, sub -> PersonalSubtask in
+            var copy = sub
+            if offset == 0 {
+                copy.indentLevel = newHeadLevel
+                copy.relation = relation
+            } else {
+                let relDepth = max(1, sub.indentLevel - baseOldLevel)
+                copy.indentLevel = min(newHeadLevel + relDepth, PersonalSubtask.maxIndentLevel)
+            }
+            return copy
+        }
+
+        items[idx].subtasks.insert(contentsOf: shifted, at: insertPos)
         save()
     }
 
-    // MARK: - Folder-Tree Ownership Transfers (Nest / Move Subtree / Detach to Main)
+    /// Reorders a task (along with its entire subtree) vertically and/or adjusts its indentation level cleanly.
+    func moveSubtaskSubtree(
+        in item: PersonalTodoItem,
+        subtaskId: String,
+        beforeOrAfterTargetId: String?,
+        moveDownPastTarget: Bool = false,
+        indentDelta: Int = 0,
+        relationOverride: StepRelation? = nil
+    ) {
+        guard let idx = items.firstIndex(where: { $0.id == item.id }),
+              let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }) else { return }
 
-    /// Nests an entire task thread card inside another task thread card (changing ownership like dragging into a folder).
-    func nestMainItem(_ draggedId: String, into targetId: String) {
+        let endIdx = subtreeEndIndex(at: sIdx, in: items[idx].subtasks)
+        let extracted = Array(items[idx].subtasks[sIdx...endIdx])
+        let baseOldLevel = extracted[0].indentLevel
+
+        if let targetId = beforeOrAfterTargetId,
+           let tIdx = items[idx].subtasks.firstIndex(where: { $0.id == targetId }),
+           tIdx >= sIdx && tIdx <= endIdx {
+            // Target is inside our own subtree -> ignore vertical move
+            if indentDelta == 0 && relationOverride == nil { return }
+        }
+
+        var working = items[idx].subtasks
+        working.removeSubrange(sIdx...endIdx)
+
+        let insertAt: Int
+        if let targetId = beforeOrAfterTargetId,
+           targetId != subtaskId,
+           let tIdx = working.firstIndex(where: { $0.id == targetId }) {
+            if moveDownPastTarget {
+                insertAt = subtreeEndIndex(at: tIdx, in: working) + 1
+            } else {
+                insertAt = tIdx
+            }
+        } else if indentDelta < 0 {
+            // Outdenting in-place: place right after former parent's remaining children so siblings stay under former parent!
+            var pos = min(sIdx, working.count)
+            while pos < working.count && working[pos].indentLevel >= baseOldLevel {
+                pos += 1
+            }
+            insertAt = pos
+        } else {
+            insertAt = min(sIdx, working.count)
+        }
+
+        let maxAllowedLevel: Int
+        if insertAt == 0 {
+            maxAllowedLevel = baseOldLevel >= 1 && indentDelta >= 0 ? 1 : 0
+        } else {
+            maxAllowedLevel = min(working[insertAt - 1].indentLevel + 1, PersonalSubtask.maxIndentLevel)
+        }
+        let desiredLevel = max(0, baseOldLevel + indentDelta)
+        let newHeadLevel = min(desiredLevel, maxAllowedLevel)
+
+        let didMovePosition = (insertAt != sIdx)
+        let didChangeLevel = (newHeadLevel != baseOldLevel)
+        let nextRel = relationOverride ?? extracted[0].relation
+        let didChangeRel = (nextRel != extracted[0].relation)
+        guard didMovePosition || didChangeLevel || didChangeRel else { return }
+
+        let undoLabel: String
+        if didChangeLevel {
+            undoLabel = newHeadLevel == 0 ? "设为主任务" : "调整缩进层级"
+        } else if didMovePosition {
+            undoLabel = "排序任务"
+        } else {
+            undoLabel = "切换串并行"
+        }
+        recordUndo(label: undoLabel)
+
+        let shifted = extracted.enumerated().map { offset, sub -> PersonalSubtask in
+            var copy = sub
+            if offset == 0 {
+                copy.indentLevel = newHeadLevel
+                copy.relation = nextRel
+            } else {
+                let relDepth = max(1, sub.indentLevel - baseOldLevel)
+                copy.indentLevel = min(newHeadLevel + relDepth, PersonalSubtask.maxIndentLevel)
+            }
+            return copy
+        }
+
+        working.insert(contentsOf: shifted, at: insertAt)
+        items[idx].subtasks = working
+        save()
+    }
+
+    /// Combines an entire 标题卡片 into another 标题卡片:
+    /// By default (`asSubtaskRelation == nil`), appends at the bottom as a 主任务 (`indentLevel = 0`) and shifts its children by +1!
+    func nestMainItem(_ draggedId: String, into targetId: String, asSubtaskRelation: StepRelation? = nil) {
         guard draggedId != targetId,
               let fromIdx = items.firstIndex(where: { $0.id == draggedId }),
               items.contains(where: { $0.id == targetId }) else { return }
 
-        recordUndo(label: "归入子任务")
+        recordUndo(label: asSubtaskRelation == nil ? "归入标题为主任务" : "归入为\(asSubtaskRelation!.label)小任务")
         let dragged = items.remove(at: fromIdx)
         guard let targetIdx = items.firstIndex(where: { $0.id == targetId }) else {
             items.insert(dragged, at: fromIdx)
             return
         }
 
+        let headLevel: Int
+        let headRelation: StepRelation
+        if let rel = asSubtaskRelation {
+            // Attach under the last task of target card (auto-indented), or at level 1 if target has no tasks yet
+            if let lastMainIdx = items[targetIdx].subtasks.lastIndex(where: { $0.indentLevel == 0 }) {
+                headLevel = min(items[targetIdx].subtasks[lastMainIdx].indentLevel + 1, PersonalSubtask.maxIndentLevel)
+            } else {
+                headLevel = 1
+            }
+            headRelation = rel
+        } else {
+            headLevel = 0
+            headRelation = .parallel
+        }
+
         let convertedMain = PersonalSubtask(
             title: dragged.title,
+            notes: dragged.notes,
             isCompleted: dragged.isCompleted,
             harness: dragged.sourceHarness == items[targetIdx].sourceHarness ? nil : dragged.sourceHarness,
-            relation: .serial,
-            indentLevel: 1,
+            relation: headRelation,
+            indentLevel: headLevel,
             reminderAt: dragged.reminderAt,
             reminderFired: dragged.reminderFired
         )
+
+        let childShift = headLevel + 1
         let shiftedChildren = dragged.subtasks.map { child -> PersonalSubtask in
             var copy = child
-            copy.indentLevel = min(child.indentLevel + 1, 4)
+            copy.indentLevel = min(child.indentLevel + childShift, PersonalSubtask.maxIndentLevel)
             return copy
         }
 
         items[targetIdx].subtasks.append(convertedMain)
         items[targetIdx].subtasks.append(contentsOf: shiftedChildren)
-
-        if !dragged.notes.isEmpty {
-            if items[targetIdx].notes.isEmpty {
-                items[targetIdx].notes = dragged.notes
-            } else {
-                items[targetIdx].notes += " | " + dragged.notes
-            }
-        }
         save()
     }
 
-    /// Moves a subtask (along with its contiguous indented subtree) into another task thread card.
-    func moveSubtask(_ stepId: String, from sourceTodoId: String, to targetTodoId: String) {
+    /// Moves a task (and its subtree) from one 标题卡片 into another 标题卡片 (appended at end as 主任务 by default).
+    func moveSubtask(
+        _ stepId: String,
+        from sourceTodoId: String,
+        to targetTodoId: String
+    ) {
         guard sourceTodoId != targetTodoId,
               let srcIdx = items.firstIndex(where: { $0.id == sourceTodoId }),
               let dstIdx = items.firstIndex(where: { $0.id == targetTodoId }),
               let sIdx = items[srcIdx].subtasks.firstIndex(where: { $0.id == stepId }) else { return }
 
-        recordUndo(label: "移动子任务")
-        let baseLevel = items[srcIdx].subtasks[sIdx].indentLevel
-        var endIdx = sIdx
-        while endIdx + 1 < items[srcIdx].subtasks.count && items[srcIdx].subtasks[endIdx + 1].indentLevel > baseLevel {
-            endIdx += 1
-        }
-
+        recordUndo(label: "移入其他标题")
+        let endIdx = subtreeEndIndex(at: sIdx, in: items[srcIdx].subtasks)
         let extracted = Array(items[srcIdx].subtasks[sIdx...endIdx])
+        let baseLevel = extracted[0].indentLevel
         items[srcIdx].subtasks.removeSubrange(sIdx...endIdx)
 
         let normalized = extracted.enumerated().map { offset, sub -> PersonalSubtask in
             var copy = sub
-            let relDepth = max(0, sub.indentLevel - baseLevel)
-            copy.indentLevel = min(1 + relDepth, 4)
-            copy.relation = (offset == 0 || relDepth > 0) ? .serial : .parallel
+            if offset == 0 {
+                copy.indentLevel = 0
+            } else {
+                let relDepth = max(1, sub.indentLevel - baseLevel)
+                copy.indentLevel = min(relDepth, PersonalSubtask.maxIndentLevel)
+            }
             return copy
         }
         items[dstIdx].subtasks.append(contentsOf: normalized)
         save()
     }
 
-    /// Detaches a subtask (along with its indented subtree) into its own standalone top-level task thread card.
+    /// Detaches a task (along with its indented subtree) into its own standalone top-level 标题卡片.
     func detachSubtaskToMain(
         _ stepId: String,
         from sourceTodoId: String,
@@ -718,21 +833,20 @@ final class TodoStore: ObservableObject {
         guard let srcIdx = items.firstIndex(where: { $0.id == sourceTodoId }),
               let sIdx = items[srcIdx].subtasks.firstIndex(where: { $0.id == stepId }) else { return }
 
-        recordUndo(label: "独立为主任务")
+        recordUndo(label: "独立为新标题")
         let source = items[srcIdx]
-        let baseLevel = source.subtasks[sIdx].indentLevel
-        var endIdx = sIdx
-        while endIdx + 1 < source.subtasks.count && source.subtasks[endIdx + 1].indentLevel > baseLevel {
-            endIdx += 1
-        }
-
+        let endIdx = subtreeEndIndex(at: sIdx, in: source.subtasks)
         let extracted = Array(items[srcIdx].subtasks[sIdx...endIdx])
         items[srcIdx].subtasks.removeSubrange(sIdx...endIdx)
 
         guard let head = extracted.first else { return }
+        let baseLevel = head.indentLevel
         let children = extracted.dropFirst().map { sub -> PersonalSubtask in
             var copy = sub
-            copy.indentLevel = max(0, min(sub.indentLevel - baseLevel, 4))
+            // Direct children of `head` become level 0 主任务 if they didn't have deeper children, or keep relative depth cleanly:
+            // wait — if `head` was a 主任务 (level 0), its level-1 串/并行小任务 stay level 1 if kept, OR become level 0 主任务 under the new 标题!
+            // Shift by (baseLevel + 1) so direct children of the newly promoted 标题 become 主任务 (level 0) and grandchildren stay level >= 1 小任务!
+            copy.indentLevel = max(0, min(sub.indentLevel - (baseLevel + 1), PersonalSubtask.maxIndentLevel))
             return copy
         }
 
@@ -740,9 +854,9 @@ final class TodoStore: ObservableObject {
             projectName: toProjectName ?? source.projectName,
             projectPath: toProjectName != nil ? projectPath : source.projectPath,
             title: head.title,
-            notes: "",
+            notes: head.notes,
             sourceHarness: head.harness ?? source.sourceHarness,
-            isPinned: false,
+            isPinned: source.isPinned && toProjectName == nil,
             isCompleted: head.isCompleted,
             subtasks: children,
             reminderAt: head.reminderAt,
@@ -755,122 +869,12 @@ final class TodoStore: ObservableObject {
         save()
     }
 
-    func reorderSubtask(in item: PersonalTodoItem, fromId: String, toId: String) {
-        guard fromId != toId,
-              let idx = items.firstIndex(where: { $0.id == item.id }),
-              let fromIdx = items[idx].subtasks.firstIndex(where: { $0.id == fromId }),
-              let toIdx = items[idx].subtasks.firstIndex(where: { $0.id == toId }) else { return }
-        recordUndo(label: "排序子任务")
-        var moved = items[idx].subtasks.remove(at: fromIdx)
-        let prevLevel = (toIdx == 0) ? 0 : items[idx].subtasks[toIdx - 1].indentLevel
-        if moved.indentLevel > prevLevel + 1 {
-            moved.indentLevel = min(prevLevel + 1, 4)
-        }
-        moved.relation = (moved.indentLevel > prevLevel) ? .serial : .parallel
-        items[idx].subtasks.insert(moved, at: toIdx)
-        save()
-    }
-
-    /// Swaps a subtask with the main task (promoting the subtask to #1 and placing the old main task at subtasks[0]).
-    @discardableResult
-    func swapSubtaskWithMain(in item: PersonalTodoItem, subtaskId: String) -> String? {
-        guard let idx = items.firstIndex(where: { $0.id == item.id }),
-              let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }) else { return nil }
-
-        recordUndo(label: "升为主任务")
-        // Move the subtask to index 0 first if not already at 0
-        if sIdx != 0 {
-            let moved = items[idx].subtasks.remove(at: sIdx)
-            items[idx].subtasks.insert(moved, at: 0)
-        }
-
-        let oldMainTitle = items[idx].title
-        let oldMainCompleted = items[idx].isCompleted
-        let oldMainHarness = items[idx].sourceHarness
-        let oldMainReminderAt = items[idx].reminderAt
-        let oldMainReminderFired = items[idx].reminderFired
-
-        let promoted = items[idx].subtasks[0]
-        items[idx].title = promoted.title
-        items[idx].isCompleted = promoted.isCompleted
-        items[idx].reminderAt = promoted.reminderAt
-        items[idx].reminderFired = promoted.reminderFired
-        if let stepHarness = promoted.harness {
-            items[idx].sourceHarness = stepHarness
-        }
-
-        items[idx].subtasks[0].title = oldMainTitle
-        items[idx].subtasks[0].isCompleted = oldMainCompleted
-        items[idx].subtasks[0].reminderAt = oldMainReminderAt
-        items[idx].subtasks[0].reminderFired = oldMainReminderFired
-        if promoted.harness != nil {
-            items[idx].subtasks[0].harness = oldMainHarness
-        }
-
-        save()
-        return items[idx].subtasks[0].id
-    }
-
     func toggleSubtask(in item: PersonalTodoItem, subtaskId: String) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }),
               let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }) else { return }
 
-        // If completing an active parent subtask that has an uncompleted indented child directly beneath it:
-        // archive the finished step and promote its first uncompleted child up into its slot!
-        let step = items[idx].subtasks[sIdx]
-        let willComplete = !step.isCompleted
-        if willComplete,
-           sIdx + 1 < items[idx].subtasks.count,
-           items[idx].subtasks[sIdx + 1].indentLevel > step.indentLevel {
-            var childIdx: Int? = nil
-            var scan = sIdx + 1
-            while scan < items[idx].subtasks.count && items[idx].subtasks[scan].indentLevel > step.indentLevel {
-                if !items[idx].subtasks[scan].isCompleted {
-                    childIdx = scan
-                    break
-                }
-                scan += 1
-            }
-            if let promoteIdx = childIdx {
-                recordUndo(label: "完成子任务", wasCompletion: true)
-                let promoted = items[idx].subtasks[promoteIdx]
-                let promotedLevel = promoted.indentLevel
-                let archivedStep = PersonalTodoItem(
-                    projectName: items[idx].projectName,
-                    projectPath: items[idx].projectPath,
-                    title: step.title,
-                    notes: "",
-                    sourceHarness: step.harness ?? items[idx].sourceHarness,
-                    isPinned: false,
-                    isCompleted: true,
-                    subtasks: [],
-                    createdAt: items[idx].createdAt,
-                    completedAt: Date()
-                )
-
-                items[idx].subtasks[sIdx].title = promoted.title
-                items[idx].subtasks[sIdx].reminderAt = promoted.reminderAt
-                items[idx].subtasks[sIdx].reminderFired = promoted.reminderFired
-                if let h = promoted.harness {
-                    items[idx].subtasks[sIdx].harness = h
-                }
-                items[idx].subtasks.remove(at: promoteIdx)
-
-                var k = promoteIdx
-                while k < items[idx].subtasks.count && items[idx].subtasks[k].indentLevel >= promotedLevel {
-                    items[idx].subtasks[k].indentLevel = max(step.indentLevel, items[idx].subtasks[k].indentLevel - 1)
-                    let prevL = (k == 0) ? 0 : items[idx].subtasks[k - 1].indentLevel
-                    items[idx].subtasks[k].relation = (items[idx].subtasks[k].indentLevel > prevL) ? .serial : .parallel
-                    k += 1
-                }
-                items.append(archivedStep)
-                TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
-                save()
-                return
-            }
-        }
-
-        recordUndo(label: willComplete ? "完成子任务" : "取消完成", wasCompletion: willComplete)
+        let willComplete = !items[idx].subtasks[sIdx].isCompleted
+        recordUndo(label: willComplete ? "完成任务" : "取消完成", wasCompletion: willComplete)
         items[idx].subtasks[sIdx].isCompleted.toggle()
         if willComplete {
             TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
@@ -886,8 +890,18 @@ final class TodoStore: ObservableObject {
               let idx = items.firstIndex(where: { $0.id == item.id }),
               let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }),
               items[idx].subtasks[sIdx].title != trimmed else { return }
-        recordUndo(label: "修改子任务")
+        recordUndo(label: "修改任务")
         items[idx].subtasks[sIdx].title = trimmed
+        save()
+    }
+
+    func updateSubtaskNotes(in item: PersonalTodoItem, subtaskId: String, notes: String) {
+        let normalized = notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : notes
+        guard let idx = items.firstIndex(where: { $0.id == item.id }),
+              let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }),
+              items[idx].subtasks[sIdx].notes != normalized else { return }
+        recordUndo(label: "修改任务备注", coalesceNotes: true)
+        items[idx].subtasks[sIdx].notes = normalized
         save()
     }
 
@@ -903,16 +917,15 @@ final class TodoStore: ObservableObject {
     func deleteSubtask(in item: PersonalTodoItem, subtaskId: String) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }),
               let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }) else { return }
-        recordUndo(label: "删除子任务")
+        recordUndo(label: "删除任务")
         let removedLevel = items[idx].subtasks[sIdx].indentLevel
         items[idx].subtasks.remove(at: sIdx)
         TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
-        // Pull any directly nested deeper steps left by 1 level to avoid orphan indentation gaps
+
+        // Pull directly nested deeper children left by 1 level so no orphan indentation gap remains
         var k = sIdx
         while k < items[idx].subtasks.count && items[idx].subtasks[k].indentLevel > removedLevel {
             items[idx].subtasks[k].indentLevel = max(0, items[idx].subtasks[k].indentLevel - 1)
-            let prevLevel = (k == 0) ? 0 : items[idx].subtasks[k - 1].indentLevel
-            items[idx].subtasks[k].relation = (items[idx].subtasks[k].indentLevel > prevLevel) ? .serial : .parallel
             k += 1
         }
         save()
@@ -923,10 +936,13 @@ final class TodoStore: ObservableObject {
               let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }) else { return }
         let target = sIdx + offset
         guard target >= 0 && target < items[idx].subtasks.count else { return }
-        recordUndo(label: "排序子任务")
-        let elem = items[idx].subtasks.remove(at: sIdx)
-        items[idx].subtasks.insert(elem, at: target)
-        save()
+        let targetId = items[idx].subtasks[target].id
+        moveSubtaskSubtree(
+            in: item,
+            subtaskId: subtaskId,
+            beforeOrAfterTargetId: targetId,
+            moveDownPastTarget: offset > 0
+        )
     }
 
     func delete(_ item: PersonalTodoItem) {

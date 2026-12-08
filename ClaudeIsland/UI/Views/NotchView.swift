@@ -125,8 +125,8 @@ struct NotchView: View {
         .preferredColorScheme(.dark)
         .onAppear {
             sessionMonitor.startMonitoring()
-            // On non-notched devices, keep visible so users have a target to interact with
-            if !viewModel.hasPhysicalNotch {
+            // On non-notched devices (or if already opened before appear), ensure view is visible
+            if !viewModel.hasPhysicalNotch || viewModel.status != .closed {
                 isVisible = true
             }
             syncPowerState()
