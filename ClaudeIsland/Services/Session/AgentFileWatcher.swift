@@ -199,8 +199,7 @@ class AgentFileWatcherManager {
 
 /// Bridge between AgentFileWatcherManager and SessionStore
 /// Converts delegate callbacks into SessionEvent processing
-@MainActor
-class AgentFileWatcherBridge: AgentFileWatcherDelegate {
+final class AgentFileWatcherBridge: AgentFileWatcherDelegate, Sendable {
     static let shared = AgentFileWatcherBridge()
 
     private init() {}

@@ -57,7 +57,8 @@ class NotchPanel: NSPanel {
         // We use global event monitors to detect hover/clicks on the notch area
         ignoresMouseEvents = true
 
-        isReleasedWhenClosed = true
+        // Window is owned by NotchWindowController via ARC; prevent double-release on screen hotplug close()
+        isReleasedWhenClosed = false
         acceptsMouseMovedEvents = false
     }
 
@@ -65,6 +66,13 @@ class NotchPanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleStandardTextEditingKeyEquivalent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     // MARK: - Click-through for areas outside the panel content
 
@@ -151,5 +159,62 @@ class NotchPanel: NSPanel {
         ) {
             cgEvent.post(tap: .cghidEventTap)
         }
+    }
+}
+
+extension NSWindow {
+    /// Reliable Cmd+C / Cmd+V / Cmd+X / Cmd+A / Cmd+Z / Shift+Cmd+Z dispatch for accessory NSPanels.
+    /// Immune to SwiftUI Scene resetting NSApp.mainMenu and works identically in English & Chinese Pinyin IME.
+    func handleStandardTextEditingKeyEquivalent(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard mods.contains(.command),
+              !mods.contains(.option),
+              !mods.contains(.control) else {
+            return false
+        }
+        let isShift = mods.contains(.shift)
+        if let tv = self.firstResponder as? NSTextView {
+            if tv.hasMarkedText() {
+                return false
+            }
+            switch event.keyCode {
+            case 8 where !isShift: // C -> Copy
+                tv.copy(nil)
+                return true
+            case 9 where !isShift: // V -> Paste
+                tv.paste(nil)
+                return true
+            case 7 where !isShift: // X -> Cut
+                tv.cut(nil)
+                return true
+            case 0 where !isShift: // A -> Select All
+                tv.selectAll(nil)
+                return true
+            case 6: // Z -> Undo / Redo inside active text input
+                if isShift {
+                    if tv.undoManager?.canRedo == true {
+                        tv.undoManager?.redo()
+                        return true
+                    }
+                } else {
+                    if tv.undoManager?.canUndo == true {
+                        tv.undoManager?.undo()
+                        return true
+                    }
+                }
+                return false
+            default:
+                return false
+            }
+        }
+
+        // Also allow Cmd+C / Cmd+A on non-TextView selectable text responders (e.g. selectable Text)
+        if !isShift && event.keyCode == 8 {
+            return NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self)
+        }
+        if !isShift && event.keyCode == 0 {
+            return NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: self)
+        }
+        return false
     }
 }

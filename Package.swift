@@ -28,6 +28,11 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("UserNotifications")
             ]
+        ),
+        .testTarget(
+            name: "VibeNotchTests",
+            dependencies: ["VibeNotch"],
+            path: "Tests/VibeNotchTests"
         )
     ],
     swiftLanguageModes: [.v5]

@@ -59,11 +59,12 @@ struct TodosView: View {
     @ObservedObject var todoStore: TodoStore
     @ObservedObject private var projectsStore = RecentProjectsStore.shared
     @ObservedObject private var rewards = TaskRewardEngine.shared
+    @ObservedObject private var foldStore = TodoFoldStateStore.shared
 
     @State private var selectedProjectFilter: String? = nil
     @State private var selectedHarnessFilter: TodoHarnessFilter = .all
 
-    // Smart New-Title & 3-Tier Task Builder Composer State
+    // Smart New-Title & Pure-Indentation Task Builder Composer State
     @State private var draftProject: String = ""
     @State private var draftHarness: AgentHarness? = .claudeCode
     @State private var newTodoText: String = ""
@@ -78,13 +79,8 @@ struct TodosView: View {
 
     @State private var isAddingProject: Bool = false
     @State private var newProjectName: String = ""
-    @State private var showCompleted: Bool = false
     @State private var copiedTodoId: String? = nil
     @State private var expandedTodoId: String? = nil
-    @State private var focusedTopicId: String? = nil
-    @State private var openTopicNoteIds: Set<String> = []
-    @State private var collapsedTodoIds: Set<String> = []
-    @State private var collapsedProjectKeys: Set<String> = []
     @State private var inlineProjectAddKey: String? = nil
     @State private var inlineProjectAddText: String = ""
     @FocusState private var isInlineProjectAddFocused: Bool
@@ -258,7 +254,7 @@ struct TodosView: View {
     private var visiblePendingOrder: [PersonalTodoItem] {
         if selectedProjectFilter == nil {
             return groupedPendingSections.flatMap { section in
-                collapsedProjectKeys.contains(section.id) ? [] : section.items
+                foldStore.isProjectCollapsed(section.id) ? [] : section.items
             }
         }
         return filteredPending
@@ -339,7 +335,7 @@ struct TodosView: View {
 
         if selectedProjectFilter == nil {
             if let collapsedSec = groupedPendingSections.first(where: { sec in
-                guard collapsedProjectKeys.contains(sec.id), let f = sectionFrameCache.frames[sec.id] else { return false }
+                guard foldStore.isProjectCollapsed(sec.id), let f = sectionFrameCache.frames[sec.id] else { return false }
                 return location.y >= f.minY && location.y <= f.maxY
             }) {
                 if collapsedDropProjectKey != collapsedSec.id {
@@ -448,7 +444,7 @@ struct TodosView: View {
             }
             TaskHaptics.toggleFold()
             withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                collapsedTodoIds.remove(combineTarget)
+                foldStore.setTodoCollapsed(combineTarget, collapsed: false)
                 todoStore.nestMainItem(dragged, into: combineTarget, asSubtaskRelation: nil)
             }
             return
@@ -465,7 +461,7 @@ struct TodosView: View {
                 cardDragOffsetY = 0
             }
             withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                collapsedProjectKeys.remove(section.id)
+                foldStore.setProjectCollapsed(section.id, collapsed: false)
                 todoStore.moveMainItem(fromId: dragged, toProjectName: section.projectName, projectPath: section.projectPath)
             }
             return
@@ -589,11 +585,11 @@ struct TodosView: View {
             externalStepDetachStandalone = false
 
             if let targetCardId {
-                collapsedTodoIds.remove(targetCardId)
+                foldStore.setTodoCollapsed(targetCardId, collapsed: false)
                 todoStore.moveSubtask(stepId, from: sourceTodoId, to: targetCardId)
             } else if let targetProjKey,
                       let section = groupedPendingSections.first(where: { $0.id == targetProjKey }) {
-                collapsedProjectKeys.remove(section.id)
+                foldStore.setProjectCollapsed(section.id, collapsed: false)
                 todoStore.detachSubtaskToMain(
                     stepId,
                     from: sourceTodoId,
@@ -830,11 +826,6 @@ struct TodosView: View {
                         inlineProjectAddKey = nil
                         inlineProjectAddText = ""
                     }
-                    if let prevId = focusedTopicId,
-                       todoStore.items.first(where: { $0.id == prevId })?.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
-                        openTopicNoteIds.remove(prevId)
-                        focusedTopicId = nil
-                    }
                     NSApp.keyWindow?.makeFirstResponder(nil)
                 }
         }
@@ -863,7 +854,7 @@ struct TodosView: View {
         allSections: [ProjectTaskSection],
         cachedRecentProjects: [RecentProject]
     ) -> some View {
-        let isCollapsed = collapsedProjectKeys.contains(section.id)
+        let isCollapsed = foldStore.isProjectCollapsed(section.id)
         let isDraggingThisSection = draggingProjectKey == section.id
         let isSettlingThisSection = settlingSectionKey == section.id
         let isDetachTarget = externalStepTargetProjectKey == section.id
@@ -887,15 +878,11 @@ struct TodosView: View {
                 suppressTap: didJustDragProject || isDraggingThisSection,
                 onToggleCollapse: {
                     TaskHaptics.toggleFold()
-                    if isCollapsed {
-                        collapsedProjectKeys.remove(section.id)
-                    } else {
-                        collapsedProjectKeys.insert(section.id)
-                    }
+                    foldStore.toggleProject(section.id)
                 },
                 onQuickAddHere: {
                     TaskHaptics.toggleFold()
-                    collapsedProjectKeys.remove(section.id)
+                    foldStore.setProjectCollapsed(section.id, collapsed: false)
                     if inlineProjectAddKey == section.id && inlineProjectAddText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         inlineProjectAddKey = nil
                     } else {
@@ -951,7 +938,7 @@ struct TodosView: View {
                     .transition(.opacity)
             }
 
-            SmoothAccordion(isExpanded: !isCollapsed, unclipWhenSettled: true) {
+            SmoothAccordion(isExpanded: !isCollapsed) {
                 VStack(spacing: 2.5) {
                     ForEach(section.items) { item in
                         pendingTodoRow(item, cachedRecentProjects: cachedRecentProjects)
@@ -1075,35 +1062,20 @@ struct TodosView: View {
 
     private func topicNotesOpenBinding(for item: PersonalTodoItem) -> Binding<Bool> {
         Binding(
-            get: { openTopicNoteIds.contains(item.id) },
+            get: { foldStore.isTopicNoteOpen(item.id) },
             set: { open in
-                if open {
-                    openTopicNoteIds.insert(item.id)
-                } else {
-                    openTopicNoteIds.remove(item.id)
-                    if focusedTopicId == item.id {
-                        focusedTopicId = nil
-                    }
-                }
+                foldStore.setTopicNoteOpen(item.id, open: open)
             }
         )
     }
 
-    private func handleTopicFocusTap(_ item: PersonalTodoItem) {
-        if openTopicNoteIds.contains(item.id) {
-            openTopicNoteIds.remove(item.id)
-            if focusedTopicId == item.id {
-                focusedTopicId = nil
+    private func todoCollapsedBinding(for item: PersonalTodoItem) -> Binding<Bool> {
+        Binding(
+            get: { foldStore.isTodoCollapsed(item.id) },
+            set: { collapsed in
+                foldStore.setTodoCollapsed(item.id, collapsed: collapsed)
             }
-        } else {
-            if let prevId = focusedTopicId,
-               prevId != item.id,
-               todoStore.items.first(where: { $0.id == prevId })?.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
-                openTopicNoteIds.remove(prevId)
-            }
-            focusedTopicId = item.id
-            openTopicNoteIds.insert(item.id)
-        }
+        )
     }
 
     private func pendingTodoRow(_ item: PersonalTodoItem, cachedRecentProjects: [RecentProject]) -> some View {
@@ -1168,19 +1140,7 @@ struct TodosView: View {
                 }
             ),
             isTopicNotesOpen: topicNotesOpenBinding(for: item),
-            onFocusTopicTap: {
-                handleTopicFocusTap(item)
-            },
-            isTreeCollapsed: Binding(
-                get: { collapsedTodoIds.contains(item.id) },
-                set: { collapsed in
-                    if collapsed {
-                        collapsedTodoIds.insert(item.id)
-                    } else {
-                        collapsedTodoIds.remove(item.id)
-                    }
-                }
-            ),
+            isTreeCollapsed: todoCollapsedBinding(for: item),
             onCopy: {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(copyText(for: item), forType: .string)
@@ -1491,9 +1451,9 @@ struct TodosView: View {
         return end
     }
 
-    /// 标题添加主任务：默认排在最后一个（`indentLevel = 0`）
+    /// 标题下添加子任务：默认缩进一级（`indentLevel = 0`）；回车连加保持同级不继续缩进
     private func appendDraftMainTask() {
-        let step = ComposerDraftStep(title: "", indentLevel: 0, relation: .parallel)
+        let step = ComposerDraftStep(title: "", indentLevel: 0, relation: .serial)
         withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
             draftSteps.append(step)
         }
@@ -1502,12 +1462,12 @@ struct TodosView: View {
         }
     }
 
-    /// 在第 `parentIdx` 个主任务或子任务下添加「并行 / 串行」小任务：自动缩进（`parent.indentLevel + 1`），排在该父任务子树末尾！
-    private func appendIndentedDraftChild(under parentIdx: Int, relation: StepRelation) {
+    /// 在第 `parentIdx` 个任务下添加缩进子任务：自动向右缩进一级（`parent.indentLevel + 1`），排在该父任务子树末尾！
+    private func appendIndentedDraftChild(under parentIdx: Int) {
         guard parentIdx >= 0 && parentIdx < draftSteps.count else { return }
         let childLevel = min(draftSteps[parentIdx].indentLevel + 1, PersonalSubtask.maxIndentLevel)
         let insertAt = draftSubtreeEndIndex(at: parentIdx) + 1
-        let child = ComposerDraftStep(title: "", indentLevel: childLevel, relation: relation)
+        let child = ComposerDraftStep(title: "", indentLevel: childLevel, relation: .serial)
         withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
             draftSteps.insert(child, at: insertAt)
         }
@@ -1517,12 +1477,11 @@ struct TodosView: View {
     }
 
     private func expandParsedPlanIntoBuilder(_ plan: ParsedTaskPlan) {
-        let effectiveKind = overrideDraftPlanKind
         TaskHaptics.toggleFold()
         withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
             newTodoText = plan.mainTitle
             draftSteps = plan.steps.map {
-                ComposerDraftStep(title: $0.title, indentLevel: 1, relation: effectiveKind ?? $0.relation)
+                ComposerDraftStep(title: $0.title, indentLevel: 0, relation: .serial)
             }
             disableAutoSplitForDraft = false
             overrideDraftPlanKind = nil
@@ -1629,7 +1588,7 @@ struct TodosView: View {
                     HStack(spacing: 2.5) {
                         Image(systemName: "plus")
                             .font(.system(size: 8.5, weight: .bold))
-                        Text("主任务")
+                        Text("子任务")
                             .font(.system(size: 9.5, weight: .semibold))
                     }
                     .foregroundColor(.white.opacity(0.9))
@@ -1642,7 +1601,7 @@ struct TodosView: View {
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("在此新标题末尾添加主任务（主任务右侧可继续点 +并行 / +串行 自动缩进添加小任务）")
+                .help("为此新任务添加下属子任务（默认缩进；回车连加同级，Tab/Shift+Tab 调层级）")
             }
 
             // Primary 标题 Input Row
@@ -1650,8 +1609,8 @@ struct TodosView: View {
                 let isMainFocused = (composerFocus == .mainTitle)
                 TextField(
                     draftSteps.isEmpty
-                        ? "输入新标题（题目），回车直接创建（按 Tab 或点上方「+主任务」添加下属任务）…"
-                        : "输入标题（题目名称）…",
+                        ? "输入新任务，回车直接创建（按 Tab 或点上方「+子任务」添加下级任务）…"
+                        : "输入任务名称…",
                     text: $newTodoText
                 )
                 .textFieldStyle(.plain)
@@ -1738,45 +1697,15 @@ struct TodosView: View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(draftSteps.enumerated()), id: \.element.id) { idx, step in
                 let isIndentedSub = step.indentLevel >= 1
-                let tint: Color = isIndentedSub
-                    ? (step.relation == .serial ? TerminalColors.amber : TerminalColors.blue)
-                    : Color.white
                 let isStepFocused = (composerFocus == .step(step.id))
 
                 HStack(spacing: 5) {
-                    if isIndentedSub {
-                        // 只有小任务（indentLevel >= 1）才显示 ∥并行 / ↳串行 胶囊！
-                        Button {
-                            TaskHaptics.toggleFold()
-                            withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
-                                draftSteps[idx].relation = (draftSteps[idx].relation == .serial) ? .parallel : .serial
-                            }
-                            composerFocus = .step(step.id)
-                        } label: {
-                            HStack(spacing: 2) {
-                                Text(step.relation.symbol)
-                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                Text(step.relation.label)
-                                    .font(.system(size: 9, weight: .bold))
-                            }
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(tint)
-                            .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help("点击或按 Tab 切换「↳ 串行」与「∥ 并行」（Shift+Tab 减少缩进）")
-                    } else {
-                        Image(systemName: "circle")
-                            .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.48))
-                    }
+                    Image(systemName: "circle")
+                        .font(.system(size: isIndentedSub ? 10.5 : 11))
+                        .foregroundColor(.white.opacity(max(0.32, 0.48 - Double(step.indentLevel) * 0.04)))
 
                     TextField(
-                        isIndentedSub
-                            ? "\(step.relation.label)小任务（回车连加同级小任务，空行回车完成创建）…"
-                            : "题目下的主任务（回车连加主任务，点右侧 +并行/+串行 加缩进小任务）…",
+                        "子任务（回车连加同级 · Tab 缩进 · Shift+Tab 退回）…",
                         text: Binding(
                             get: { idx < draftSteps.count ? draftSteps[idx].title : "" },
                             set: { val in
@@ -1794,37 +1723,21 @@ struct TodosView: View {
                         handleDraftStepReturn(at: idx)
                     }
 
-                    // 无论是主任务还是子任务，右侧都支持「+并行」「+串行」自动缩进添加下级小任务！
+                    // 纯缩进层级：点击 '+' 在此行下方默认缩进一级（2 格）添加子任务
                     if step.indentLevel < PersonalSubtask.maxIndentLevel {
                         Button {
                             TaskHaptics.toggleFold()
-                            appendIndentedDraftChild(under: idx, relation: .parallel)
+                            appendIndentedDraftChild(under: idx)
                         } label: {
-                            Text("+并行")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(TerminalColors.blue)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(TerminalColors.blue.opacity(0.14))
-                                .clipShape(Capsule())
+                            Image(systemName: "plus")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.white.opacity(0.75))
+                                .frame(width: 17, height: 17)
+                                .background(Color.white.opacity(0.09))
+                                .clipShape(Circle())
                         }
                         .buttonStyle(.plain)
-                        .help("在此任务下添加并行小任务（自动缩进）")
-
-                        Button {
-                            TaskHaptics.toggleFold()
-                            appendIndentedDraftChild(under: idx, relation: .serial)
-                        } label: {
-                            Text("+串行")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(TerminalColors.amber)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(TerminalColors.amber.opacity(0.14))
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .help("在此任务下添加串行小任务（自动缩进）")
+                        .help("在此任务下添加下级子任务（默认缩进）")
                     }
 
                     Button {
@@ -1843,10 +1756,10 @@ struct TodosView: View {
                 .background(Color.white.opacity(isStepFocused ? 0.085 : 0.05))
                 .overlay(
                     RoundedRectangle(cornerRadius: 7)
-                        .strokeBorder(tint.opacity(isStepFocused ? (isIndentedSub ? 0.45 : 0.28) : 0.14), lineWidth: 0.75)
+                        .strokeBorder(Color.white.opacity(isStepFocused ? 0.28 : 0.12), lineWidth: 0.75)
                 )
                 .clipShape(RoundedRectangle(cornerRadius: 7))
-                .padding(.leading, 8 + CGFloat(step.indentLevel) * 18)
+                .padding(.leading, 10 + CGFloat(step.indentLevel) * 20)
             }
 
             // Builder Footer Controls
@@ -1855,7 +1768,7 @@ struct TodosView: View {
                     TaskHaptics.toggleFold()
                     appendDraftMainTask()
                 } label: {
-                    Text("+ 添加主任务")
+                    Text("+ 添加子任务")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(.white.opacity(0.85))
                         .padding(.horizontal, 8)
@@ -1881,7 +1794,7 @@ struct TodosView: View {
                     submitNewTodo()
                 } label: {
                     HStack(spacing: 3) {
-                        Text(nonEmptyDraftStepCount > 0 ? "创建标题与 \(nonEmptyDraftStepCount) 项任务" : "创建标题")
+                        Text(nonEmptyDraftStepCount > 0 ? "创建任务与 \(nonEmptyDraftStepCount) 条子任务" : "创建任务")
                             .font(.system(size: 10.5, weight: .bold))
                         Text("↵")
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -1895,7 +1808,7 @@ struct TodosView: View {
                 .buttonStyle(.plain)
                 .disabled(!canSubmitComposer)
             }
-            .padding(.leading, 8)
+            .padding(.leading, 10)
             .padding(.top, 2)
         }
     }
@@ -1943,15 +1856,12 @@ struct TodosView: View {
 
     @ViewBuilder
     private func smartAutoSplitPreviewStrip(_ plan: ParsedTaskPlan) -> some View {
-        let effectiveKind = overrideDraftPlanKind ?? plan.primaryKind
-        let tint: Color = effectiveKind == .serial ? TerminalColors.amber : TerminalColors.blue
-
         HStack(spacing: 5) {
             Circle()
-                .fill(tint)
+                .fill(TerminalColors.amber)
                 .frame(width: 5, height: 5)
 
-            Text("可拆为标题「\(plan.mainTitle)」+ \(plan.steps.count) 条\(effectiveKind.label)小任务")
+            Text("可拆为「\(plan.mainTitle)」+ \(plan.steps.count) 条子任务")
                 .font(.system(size: 10))
                 .foregroundColor(.white.opacity(0.68))
                 .lineLimit(1)
@@ -1964,16 +1874,16 @@ struct TodosView: View {
             } label: {
                 Text("展开编辑")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(tint)
+                    .foregroundColor(TerminalColors.amber)
                     .padding(.horizontal, 6.5)
                     .padding(.vertical, 2)
-                    .background(tint.opacity(0.15))
+                    .background(TerminalColors.amber.opacity(0.15))
                     .clipShape(Capsule())
             }
             .buttonStyle(.plain)
 
             if plan.isExplicitSyntax {
-                Button("单条标题") {
+                Button("单条任务") {
                     withAnimation(.easeInOut(duration: 0.14)) {
                         disableAutoSplitForDraft = true
                     }
@@ -1997,7 +1907,10 @@ struct TodosView: View {
     private func installTopComposerKeyMonitor() {
         removeTopComposerKeyMonitor()
         topComposerKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.hasMarkedText() {
+            guard let tv = NSApp.keyWindow?.firstResponder as? NSTextView else {
+                return event
+            }
+            if tv.hasMarkedText() {
                 return event
             }
 
@@ -2011,12 +1924,9 @@ struct TodosView: View {
                 }
             }
 
-            // Tab (48):
-            // - In 标题 input: appends a level-0 主任务 row!
-            // - In a draft row:
-            //     • Shift+Tab: outdents by 1 level (level 1 -> level 0 主任务)
-            //     • Tab on level-0 主任务 (when idx > 0): auto-indents into level-1 小任务!
-            //     • Tab on level >= 1 小任务: toggles ∥并行 <-> ↳串行!
+            // Tab (48): 纯缩进层级调节
+            // - In 标题 input: appends a level-0 子任务 row!
+            // - In a draft row: Tab 向右缩进一级（最多比上一行深 1 级），Shift+Tab 向左减少一级缩进
             if event.keyCode == 48 {
                 let isShift = event.modifierFlags.contains(.shift)
                 DispatchQueue.main.async {
@@ -2026,11 +1936,11 @@ struct TodosView: View {
                         withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
                             if isShift {
                                 draftSteps[idx].indentLevel = max(0, draftSteps[idx].indentLevel - 1)
-                            } else if draftSteps[idx].indentLevel == 0 {
-                                let prevLevel = idx > 0 ? draftSteps[idx - 1].indentLevel : 0
-                                draftSteps[idx].indentLevel = min(prevLevel + 1, PersonalSubtask.maxIndentLevel)
                             } else {
-                                draftSteps[idx].relation = (draftSteps[idx].relation == .serial) ? .parallel : .serial
+                                let maxAllowed = idx > 0
+                                    ? min(draftSteps[idx - 1].indentLevel + 1, PersonalSubtask.maxIndentLevel)
+                                    : 0
+                                draftSteps[idx].indentLevel = min(draftSteps[idx].indentLevel + 1, maxAllowed)
                             }
                         }
                     } else if composerFocus == .mainTitle && !isShift {
@@ -2147,13 +2057,12 @@ struct TodosView: View {
            let plan = TaskIntentParser.parseMainInput(bodyText),
            plan.isExplicitSyntax {
             let subtasks: [PersonalSubtask] = plan.steps.map { step in
-                let relation = overrideDraftPlanKind ?? step.relation
-                return PersonalSubtask(
+                PersonalSubtask(
                     title: step.title,
                     isCompleted: false,
                     harness: nil,
-                    relation: relation,
-                    indentLevel: 1
+                    relation: .serial,
+                    indentLevel: 0
                 )
             }
             withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
@@ -2205,8 +2114,7 @@ struct TodosView: View {
         }
         for sub in item.subtasks {
             let pad = String(repeating: "  ", count: sub.indentLevel + 1)
-            let marker = sub.indentLevel >= 1 ? "\(sub.relation.symbol) " : "- "
-            lines.append("\(pad)\(marker)\(sub.isCompleted ? "[x]" : "[ ]") \(sub.title)")
+            lines.append("\(pad)- \(sub.isCompleted ? "[x]" : "[ ]") \(sub.title)")
             let cleanSubNotes = sub.notes.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanSubNotes.isEmpty {
                 let notePad = String(repeating: "  ", count: sub.indentLevel + 2)
@@ -2221,27 +2129,30 @@ struct TodosView: View {
     // MARK: - Completed Section
 
     private func completedSection(cachedRecentProjects: [RecentProject]) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let isCompletedOpen = foldStore.showCompleted
+        return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Button {
                     TaskHaptics.toggleFold()
-                    showCompleted.toggle()
+                    foldStore.showCompleted.toggle()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 9, weight: .semibold))
-                            .rotationEffect(.degrees(showCompleted ? 0 : -90))
-                            .animation(.spring(response: 0.26, dampingFraction: 0.88), value: showCompleted)
+                            .rotationEffect(.degrees(isCompletedOpen ? 0 : -90))
+                            .animation(.spring(response: 0.22, dampingFraction: 0.88), value: isCompletedOpen)
                         Text("已完成 (\(filteredCompleted.count))")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .foregroundColor(.white.opacity(0.4))
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
                 Spacer()
 
-                if showCompleted {
+                if isCompletedOpen {
                     Button("清空") {
                         todoStore.clearCompleted()
                     }
@@ -2254,7 +2165,7 @@ struct TodosView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
 
-            SmoothAccordion(isExpanded: showCompleted) {
+            SmoothAccordion(isExpanded: isCompletedOpen) {
                 VStack(spacing: 3) {
                     ForEach(filteredCompleted) { item in
                         TodoRow(
@@ -2274,19 +2185,7 @@ struct TodosView: View {
                                 }
                             ),
                             isTopicNotesOpen: topicNotesOpenBinding(for: item),
-                            onFocusTopicTap: {
-                                handleTopicFocusTap(item)
-                            },
-                            isTreeCollapsed: Binding(
-                                get: { collapsedTodoIds.contains(item.id) },
-                                set: { collapsed in
-                                    if collapsed {
-                                        collapsedTodoIds.insert(item.id)
-                                    } else {
-                                        collapsedTodoIds.remove(item.id)
-                                    }
-                                }
-                            ),
+                            isTreeCollapsed: todoCollapsedBinding(for: item),
                             onCopy: {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(copyText(for: item), forType: .string)
@@ -2304,10 +2203,10 @@ struct TodosView: View {
 
     private var emptyState: some View {
         VStack(spacing: 6) {
-            Text("当前暂无待办标题 ✨")
+            Text("当前暂无待办 ✨")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundColor(.white.opacity(0.5))
-            Text("上方输入新建标题 · 标题下加主任务 · 主任务/子任务下点「+并行 / +串行」自动缩进")
+            Text("上方输入创建任务 · 点「+」默认缩进添加下级 · 回车连加同级任务")
                 .font(.system(size: 11))
                 .foregroundColor(.white.opacity(0.3))
         }
@@ -2399,8 +2298,8 @@ private struct ProjectGroupHeader: View {
             guard !suppressTap && !isDraggingSection else { return }
             onToggleCollapse()
         }
-        .highPriorityGesture(
-            DragGesture(minimumDistance: 5, coordinateSpace: .named("todoListSpace"))
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 10, coordinateSpace: .named("todoListSpace"))
                 .onChanged { value in
                     onHeaderDragChanged(value.location.y, value.startLocation.y)
                 }

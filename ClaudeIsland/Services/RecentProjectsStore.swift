@@ -238,6 +238,11 @@ final class RecentProjectsStore: ObservableObject {
         }
     }
 
+    /// Synchronously drains all queued disk writes (called on app termination).
+    func flushSync() {
+        ioQueue.sync {}
+    }
+
     // MARK: - Strict Real Project Directory Scanner (No conversations, no files, no junk)
 
     nonisolated private static func scanRealLocalProjects() -> [RecentProject] {

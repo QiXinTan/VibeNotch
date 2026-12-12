@@ -43,6 +43,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         // Accessory policy allows NotchPanel to float cleanly above fullscreen apps & all Spaces
         NSApplication.shared.setActivationPolicy(.accessory)
         setupEditMenu()
+        // Re-assert Edit menu on next run-loop turn after SwiftUI finishes Settings scene menu initialization
+        DispatchQueue.main.async { [weak self] in
+            self?.setupEditMenu()
+        }
 
         windowManager = WindowManager()
         _ = windowManager?.setupNotchWindow()
@@ -54,6 +58,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupStatusItem()
         setupGlobalHotKeys()
         observeStatusUpdates()
+
+        // Garbage-collect fold/note UI keys belonging to permanently deleted todos/subtasks (undo-safe at launch)
+        let loadedItems = TodoStore.shared.items
+        TodoFoldStateStore.shared.pruneOrphanedIds(
+            validTodoIds: Set(loadedItems.map(\.id)),
+            validSubtaskIds: Set(loadedItems.flatMap { $0.subtasks.map(\.id) })
+        )
 
         TaskReminderManager.shared.start()
         PowerSleepManager.shared.start()
@@ -118,6 +129,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             RemoveEventHandler(handler)
         }
         screenObserver = nil
+
+        // Drain all async background persistence queues before exit so no recent note/edit is lost
+        TodoStore.shared.flushSync()
+        RecentProjectsStore.shared.flushSync()
+        TaskRewardEngine.shared.flushSync()
+        UserDefaults.standard.synchronize()
     }
 
     // MARK: - Edit Menu (for Cmd+C/V/A/Z in Todo & Chat inputs)
@@ -166,6 +183,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
 
         TodoStore.shared.$items
+            .map { items in items.reduce(into: 0) { if !$1.isCompleted { $0 += 1 } } }
+            .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.updateStatusItem()

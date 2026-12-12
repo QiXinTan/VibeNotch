@@ -48,8 +48,8 @@ actor ConversationParser {
     /// Logger for conversation parser (nonisolated static for cross-context access)
     nonisolated static let logger = Logger(subsystem: "com.claudeisland", category: "Parser")
 
-    /// Shared ISO8601 date formatter (expensive to create, reused across all message parsing)
-    nonisolated private static let isoFormatter: ISO8601DateFormatter = {
+    /// Actor-isolated ISO8601 date formatter (reused across all message parsing with zero data race)
+    private let isoFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
@@ -140,7 +140,7 @@ actor ConversationParser {
         var lastUserMessageDate: Date?
         var usage = UsageInfo()
 
-        let formatter = Self.isoFormatter
+        let formatter = self.isoFormatter
 
         // First pass: collect usage from all assistant messages
         for line in lines {
@@ -555,7 +555,7 @@ actor ConversationParser {
 
         let timestamp: Date
         if let timestampStr = json["timestamp"] as? String {
-            timestamp = Self.isoFormatter.date(from: timestampStr) ?? Date()
+            timestamp = self.isoFormatter.date(from: timestampStr) ?? Date()
         } else {
             timestamp = Date()
         }

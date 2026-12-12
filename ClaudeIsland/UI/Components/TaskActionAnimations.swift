@@ -93,6 +93,7 @@ final class ScrollActivityTracker {
         var lastOriginY: CGFloat?
         var tokens: [NSObjectProtocol] = []
 
+        @MainActor
         init(scrollView: NSScrollView) {
             self.scrollView = scrollView
             self.lastOriginY = scrollView.contentView.bounds.origin.y
@@ -147,20 +148,24 @@ final class ScrollActivityTracker {
                 forName: NSView.boundsDidChangeNotification,
                 object: scrollView.contentView,
                 queue: .main
-            ) { [weak self, weak att] _ in
+            ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let att, let sv = att.scrollView else { return }
-                    let originY = sv.contentView.bounds.origin.y
-                    if let prev = att.lastOriginY {
-                        guard abs(originY - prev) > 0.5 else { return }
-                    }
-                    att.lastOriginY = originY
-                    self?.boundsDidScroll()
+                    self?.handleBoundsDidChange(for: key)
                 }
             }
         )
 
         attachments[key] = att
+    }
+
+    private func handleBoundsDidChange(for key: ObjectIdentifier) {
+        guard let att = attachments[key], let sv = att.scrollView else { return }
+        let originY = sv.contentView.bounds.origin.y
+        if let prev = att.lastOriginY {
+            guard abs(originY - prev) > 0.5 else { return }
+        }
+        att.lastOriginY = originY
+        boundsDidScroll()
     }
 
     private func liveScrollStarted() {
@@ -245,28 +250,27 @@ private struct SmoothAccordionLayout: Layout, Animatable {
     }
 }
 
-/// Silky 120fps hardware-clipped curtain accordion (zero custom-Shape CAShapeLayer masks!):
+/// Silky 120fps hardware-clipped curtain accordion (zero custom-Shape CAShapeLayer masks, zero structural view rebuild!):
 /// - Smoothly interpolates exact container height `0 <-> naturalHeight` via `Animatable` `Layout`
-/// - Keeps AppKit hit-testing disabled immediately on collapse and unmounts content after collapse settles
-/// - Uses pure rectangular hardware `.clipped()` while animating; when `unclipWhenSettled` is true,
-///   drops clipping once settled open so cross-card / cross-project drags overflow freely with zero clip overhead
+/// - Fully interruptible mid-animation: clicking again while half-open or half-closed smoothly reverses the spring in place
+/// - Never swaps structural view branches, so child `RowSensorNSView`s and `@State` are never torn down mid-click
+/// - Keeps AppKit hit-testing disabled immediately on collapse and unmounts content only after collapse fully settles
 struct SmoothAccordion<Content: View>: View {
     let isExpanded: Bool
     var unclipWhenSettled: Bool = false
-    var expandAnimation: Animation = .spring(response: 0.30, dampingFraction: 0.88)
-    var collapseAnimation: Animation = .spring(response: 0.24, dampingFraction: 0.94)
+    var expandAnimation: Animation = .spring(response: 0.24, dampingFraction: 0.90)
+    var collapseAnimation: Animation = .spring(response: 0.20, dampingFraction: 0.94)
     @ViewBuilder let content: () -> Content
 
     @State private var isMounted: Bool
     @State private var animatedProgress: CGFloat
-    @State private var isClipping: Bool
-    @State private var settleWork: DispatchWorkItem?
+    @State private var unmountWork: DispatchWorkItem?
 
     init(
         isExpanded: Bool,
         unclipWhenSettled: Bool = false,
-        expandAnimation: Animation = .spring(response: 0.30, dampingFraction: 0.88),
-        collapseAnimation: Animation = .spring(response: 0.24, dampingFraction: 0.94),
+        expandAnimation: Animation = .spring(response: 0.24, dampingFraction: 0.90),
+        collapseAnimation: Animation = .spring(response: 0.20, dampingFraction: 0.94),
         @ViewBuilder content: @escaping () -> Content
     ) {
         self.isExpanded = isExpanded
@@ -276,11 +280,9 @@ struct SmoothAccordion<Content: View>: View {
         self.content = content
         _isMounted = State(initialValue: isExpanded)
         _animatedProgress = State(initialValue: isExpanded ? 1.0 : 0.0)
-        _isClipping = State(initialValue: !isExpanded)
     }
 
-    @ViewBuilder
-    private var accordionCore: some View {
+    var body: some View {
         SmoothAccordionLayout(progress: animatedProgress) {
             if isMounted {
                 content()
@@ -289,26 +291,16 @@ struct SmoothAccordion<Content: View>: View {
                     .environment(\.isRowSensorInteractive, isExpanded)
             }
         }
-    }
-
-    var body: some View {
-        Group {
-            if !unclipWhenSettled || isClipping {
-                accordionCore.clipped()
-            } else {
-                accordionCore
-            }
-        }
+        .clipped()
         .onChange(of: isExpanded) { _, expanded in
-            settleWork?.cancel()
-            settleWork = nil
+            unmountWork?.cancel()
+            unmountWork = nil
 
             if expanded {
                 if !isMounted {
                     var t = Transaction()
                     t.disablesAnimations = true
                     withTransaction(t) {
-                        isClipping = true
                         isMounted = true
                         animatedProgress = 0.0
                     }
@@ -319,35 +311,13 @@ struct SmoothAccordion<Content: View>: View {
                         }
                     }
                 } else {
-                    var t = Transaction()
-                    t.disablesAnimations = true
-                    withTransaction(t) {
-                        isClipping = true
-                    }
+                    // Mid-collapse reversal: smoothly retarget spring right from current progress!
                     withAnimation(expandAnimation) {
                         animatedProgress = 1.0
                     }
                 }
-
-                if unclipWhenSettled {
-                    let work = DispatchWorkItem {
-                        if isExpanded {
-                            var t = Transaction()
-                            t.disablesAnimations = true
-                            withTransaction(t) {
-                                isClipping = false
-                            }
-                        }
-                    }
-                    settleWork = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.38, execute: work)
-                }
             } else {
-                var t = Transaction()
-                t.disablesAnimations = true
-                withTransaction(t) {
-                    isClipping = true
-                }
+                // Mid-expand or idle collapse: smoothly reverse spring in place!
                 withAnimation(collapseAnimation) {
                     animatedProgress = 0.0
                 }
@@ -361,13 +331,13 @@ struct SmoothAccordion<Content: View>: View {
                         }
                     }
                 }
-                settleWork = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: work)
+                unmountWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
             }
         }
         .onDisappear {
-            settleWork?.cancel()
-            settleWork = nil
+            unmountWork?.cancel()
+            unmountWork = nil
         }
     }
 }
@@ -1250,9 +1220,11 @@ private final class RowInteractionHub {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
             guard let self else { return event }
             nonisolated(unsafe) let unsafeEvent = event
-            return MainActor.assumeIsolated {
-                self.handleEvent(unsafeEvent)
+            nonisolated(unsafe) var result: NSEvent? = event
+            MainActor.assumeIsolated {
+                result = self.handleEvent(unsafeEvent)
             }
+            return result
         }
     }
 
@@ -1277,15 +1249,16 @@ private final class RowInteractionHub {
                 return event
             }
 
-            // Bulletproof double-click detection: works even when Click #1 activates an NSPanel
-            // (macOS resets event.clickCount to 1 on activation) or user clicks at a relaxed pace!
+            // Crisp double-click window (0.28s):
+            // - Rapid tap-tap (<= 0.28s, <= 10pt) reliably opens inline rename (even across NSPanel activation)
+            // - Clicking again >= 0.28s later (including mid-animation) cleanly toggles fold/unfold instead of hijacking into rename!
             let now = CACurrentMediaTime()
-            let doubleClickWindow = max(0.45, NSEvent.doubleClickInterval)
-            let isSoftwareDoubleClick = (lastClickView === target)
+            let doubleClickWindow: CFTimeInterval = 0.28
+            let isDoubleClick = (lastClickView === target)
                 && ((now - lastClickTime) <= doubleClickWindow)
-                && (hypot(pt.x - lastClickPoint.x, pt.y - lastClickPoint.y) <= 14.0)
+                && (hypot(pt.x - lastClickPoint.x, pt.y - lastClickPoint.y) <= 10.0)
 
-            if event.clickCount >= 2 || isSoftwareDoubleClick {
+            if isDoubleClick {
                 lastClickView = nil
                 lastClickTime = 0
                 target.handleDoubleClick()
@@ -1321,6 +1294,9 @@ private final class RowInteractionHub {
     }
 
     private func hitSensor(in window: NSWindow, windowPoint: NSPoint) -> RowSensorNSView? {
+        var exactBest: (view: RowSensorNSView, centerDist: CGFloat)? = nil
+        var fallbackBest: (view: RowSensorNSView, centerDist: CGFloat)? = nil
+
         for box in boxes.values {
             guard let v = box.view,
                   v.isInteractive,
@@ -1338,11 +1314,18 @@ private final class RowInteractionHub {
             }
 
             let local = v.convert(windowPoint, from: nil)
-            if v.bounds.insetBy(dx: -2, dy: -4).contains(local) {
-                return v
+            let centerDist = abs(local.y - v.bounds.midY)
+            if v.bounds.contains(local) {
+                if exactBest == nil || centerDist < exactBest!.centerDist {
+                    exactBest = (v, centerDist)
+                }
+            } else if v.bounds.insetBy(dx: -1.5, dy: -1.5).contains(local) {
+                if fallbackBest == nil || centerDist < fallbackBest!.centerDist {
+                    fallbackBest = (v, centerDist)
+                }
             }
         }
-        return nil
+        return exactBest?.view ?? fallbackBest?.view
     }
 }
 
@@ -1367,11 +1350,11 @@ final class RowSensorNSView: NSView {
     private var lastProgressEmitTime: CFTimeInterval = 0
 
     /// Generous stillness window (480ms) before progress bar or vibration starts:
-    /// - Ensures grabbing & dragging any row (`>= 5pt`) NEVER triggers accidental hold-to-complete vibrations
-    /// - Keeps single-click / double-click editing 100% effortless
+    /// - `preEngageMaxDrift = 9.5pt` matches row-body `DragGesture(minimumDistance: 10)` so natural trackpad
+    ///   finger-pad squish on single clicks NEVER misfires or drops clicks!
     private let startGrace: TimeInterval = 0.48
-    private let preEngageMaxDrift: CGFloat = 5.5
-    private let postEngageMaxDrift: CGFloat = 11.0
+    private let preEngageMaxDrift: CGFloat = 9.5
+    private let postEngageMaxDrift: CGFloat = 16.0
 
     /// Completely transparent to AppKit hit testing so `.onHover`, `DragGesture`, and `.contextMenu` work 100% natively!
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

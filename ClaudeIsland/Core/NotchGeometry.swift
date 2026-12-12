@@ -40,7 +40,7 @@ struct NotchGeometry: Sendable {
 
     /// Check if a point is in the notch area (with padding for easier interaction)
     func isPointInNotch(_ point: CGPoint) -> Bool {
-        notchScreenRect.insetBy(dx: -10, dy: -5).contains(point)
+        notchScreenRect.insetBy(dx: -14, dy: -8).contains(point)
     }
 
     /// Check if a point is in the opened panel area

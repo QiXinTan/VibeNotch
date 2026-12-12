@@ -447,4 +447,9 @@ final class TaskRewardEngine: ObservableObject {
             }
         }
     }
+
+    /// Synchronously drains all queued disk writes (called on app termination).
+    func flushSync() {
+        ioQueue.sync {}
+    }
 }

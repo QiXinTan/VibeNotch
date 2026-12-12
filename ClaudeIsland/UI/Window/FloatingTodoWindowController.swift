@@ -17,6 +17,13 @@ private final class FloatingTodoPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleStandardTextEditingKeyEquivalent(event) {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown && (!NSApp.isActive || !self.isKeyWindow) {
             NSApp.activate(ignoringOtherApps: true)

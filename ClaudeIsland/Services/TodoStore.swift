@@ -13,6 +13,7 @@ private struct TodoUndoSnapshot {
     let items: [PersonalTodoItem]
     let actionLabel: String
     let wasCompletion: Bool
+    let coalesceKey: String?
     let createdAt: Date
 }
 
@@ -33,7 +34,9 @@ final class TodoStore: ObservableObject {
     @Published private(set) var undoNotice: String? = nil
 
     private let storageURL: URL
+    private let backupURL: URL
     private let projectsURL: URL
+    private let enableSideEffects: Bool
     private let ioQueue = DispatchQueue(label: "com.vibenotch.todostore.io", qos: .utility)
 
     private var undoStack: [TodoUndoSnapshot] = []
@@ -41,13 +44,17 @@ final class TodoStore: ObservableObject {
     private var pendingCompletions: [PendingCompletionEntry] = []
     private var undoNoticeToken: Int = 0
     private let maxUndoDepth = 50
+    private var debouncedSaveWork: DispatchWorkItem?
+    private var hasPendingDebouncedSave: Bool = false
 
-    private init() {
-        let dir = FileManager.default.homeDirectoryForCurrentUser
+    init(storageDirectory: URL? = nil, enableSideEffects: Bool = true) {
+        let dir = storageDirectory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".vibe-notch-multi", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.storageURL = dir.appendingPathComponent("todos.json")
+        self.backupURL = dir.appendingPathComponent("todos.json.bak")
         self.projectsURL = dir.appendingPathComponent("projects.json")
+        self.enableSideEffects = enableSideEffects
         load()
     }
 
@@ -66,10 +73,10 @@ final class TodoStore: ObservableObject {
         updateUndoFlags()
     }
 
-    private func recordUndo(label: String, wasCompletion: Bool = false, coalesceNotes: Bool = false) {
-        if coalesceNotes,
+    private func recordUndo(label: String, wasCompletion: Bool = false, coalesceKey: String? = nil) {
+        if let coalesceKey,
            let last = undoStack.last,
-           last.actionLabel == label,
+           last.coalesceKey == coalesceKey,
            Date().timeIntervalSince(last.createdAt) < 2.5 {
             return
         }
@@ -78,6 +85,7 @@ final class TodoStore: ObservableObject {
                 items: items,
                 actionLabel: label,
                 wasCompletion: wasCompletion,
+                coalesceKey: coalesceKey,
                 createdAt: Date()
             )
         )
@@ -113,8 +121,10 @@ final class TodoStore: ObservableObject {
     func undo() -> Bool {
         if let pending = pendingCompletions.popLast() {
             pending.cancel()
-            TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: true)
-            TaskHaptics.uncheck()
+            if enableSideEffects {
+                TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: true)
+                TaskHaptics.uncheck()
+            }
             updateUndoFlags()
             showUndoNotice("↩ 已撤回：\(pending.label)")
             return true
@@ -126,6 +136,7 @@ final class TodoStore: ObservableObject {
                 items: items,
                 actionLabel: prev.actionLabel,
                 wasCompletion: prev.wasCompletion,
+                coalesceKey: prev.coalesceKey,
                 createdAt: Date()
             )
         )
@@ -134,10 +145,12 @@ final class TodoStore: ObservableObject {
         }
         save()
 
-        if prev.wasCompletion {
-            TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: true)
+        if enableSideEffects {
+            if prev.wasCompletion {
+                TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: true)
+            }
+            TaskHaptics.uncheck()
         }
-        TaskHaptics.uncheck()
         updateUndoFlags()
         showUndoNotice("↩ 已撤回：\(prev.actionLabel)")
         return true
@@ -151,6 +164,7 @@ final class TodoStore: ObservableObject {
                 items: items,
                 actionLabel: next.actionLabel,
                 wasCompletion: next.wasCompletion,
+                coalesceKey: next.coalesceKey,
                 createdAt: Date()
             )
         )
@@ -158,7 +172,9 @@ final class TodoStore: ObservableObject {
             items = next.items
         }
         save()
-        TaskHaptics.toggleFold()
+        if enableSideEffects {
+            TaskHaptics.toggleFold()
+        }
         updateUndoFlags()
         showUndoNotice("↪ 已重做：\(next.actionLabel)")
         return true
@@ -274,10 +290,12 @@ final class TodoStore: ObservableObject {
         recordUndo(label: willComplete ? "完成标题" : "取消完成", wasCompletion: willComplete)
         items[idx].isCompleted.toggle()
         items[idx].completedAt = items[idx].isCompleted ? Date() : nil
-        if willComplete {
-            TaskReminderManager.shared.dismissAllAlerts(forItemId: item.id)
-        } else {
-            TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: false)
+        if enableSideEffects {
+            if willComplete {
+                TaskReminderManager.shared.dismissAllAlerts(forItemId: item.id)
+            } else {
+                TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: false)
+            }
         }
         save()
     }
@@ -290,9 +308,11 @@ final class TodoStore: ObservableObject {
         recordUndo(label: date == nil ? "清除提醒" : "设置提醒")
         items[idx].reminderAt = date
         items[idx].reminderFired = false
-        TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: nil)
-        if date != nil {
-            TaskReminderManager.shared.ensureNotificationAuthorization()
+        if enableSideEffects {
+            TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: nil)
+            if date != nil {
+                TaskReminderManager.shared.ensureNotificationAuthorization()
+            }
         }
         save()
     }
@@ -304,9 +324,11 @@ final class TodoStore: ObservableObject {
         recordUndo(label: date == nil ? "清除子任务提醒" : "设置子任务提醒")
         items[idx].subtasks[sIdx].reminderAt = date
         items[idx].subtasks[sIdx].reminderFired = false
-        TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
-        if date != nil {
-            TaskReminderManager.shared.ensureNotificationAuthorization()
+        if enableSideEffects {
+            TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
+            if date != nil {
+                TaskReminderManager.shared.ensureNotificationAuthorization()
+            }
         }
         save()
     }
@@ -335,7 +357,9 @@ final class TodoStore: ObservableObject {
             items[idx].reminderAt = nextDate
             items[idx].reminderFired = false
         }
-        TaskReminderManager.shared.dismissAlert(itemId: itemId, subtaskId: subtaskId)
+        if enableSideEffects {
+            TaskReminderManager.shared.dismissAlert(itemId: itemId, subtaskId: subtaskId)
+        }
         save()
     }
 
@@ -389,9 +413,9 @@ final class TodoStore: ObservableObject {
         let normalized = notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : notes
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
         if items[idx].notes != normalized {
-            recordUndo(label: "修改主题备注", coalesceNotes: true)
+            recordUndo(label: "修改本行备注", coalesceKey: "topic:\(item.id)")
             items[idx].notes = normalized
-            save()
+            scheduleDebouncedSave()
         }
     }
 
@@ -547,7 +571,7 @@ final class TodoStore: ObservableObject {
         guard !newSteps.isEmpty else { return nil }
 
         if shouldRecordUndo {
-            recordUndo(label: "添加\(newSteps[0].relation.label)小任务")
+            recordUndo(label: "添加子任务")
         }
         items[idx].subtasks.insert(contentsOf: newSteps, at: insertPos)
         save()
@@ -558,12 +582,11 @@ final class TodoStore: ObservableObject {
         guard plan.isMultiStep, let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
         recordUndo(label: "智能拆分")
         items[idx].title = plan.mainTitle
-        _ = addIndentedChildSubtasks(
+        _ = addMainTasksUnderTitle(
             to: items[idx],
-            parentStepId: nil,
-            explicitLevel: 1,
-            drafts: plan.steps,
+            titles: plan.steps.map(\.title),
             harness: nil,
+            afterMainStepId: nil,
             shouldRecordUndo: false
         )
     }
@@ -621,7 +644,7 @@ final class TodoStore: ObservableObject {
         // Prevent nesting a parent task inside one of its own descendants
         guard !(initialTargetIdx >= sIdx && initialTargetIdx <= endIdx) else { return }
 
-        recordUndo(label: "缩进为\(relation.label)小任务")
+        recordUndo(label: "缩进为下级子任务")
 
         let extracted = Array(items[idx].subtasks[sIdx...endIdx])
         let baseOldLevel = extracted[0].indentLevel
@@ -747,7 +770,7 @@ final class TodoStore: ObservableObject {
               let fromIdx = items.firstIndex(where: { $0.id == draggedId }),
               items.contains(where: { $0.id == targetId }) else { return }
 
-        recordUndo(label: asSubtaskRelation == nil ? "归入标题为主任务" : "归入为\(asSubtaskRelation!.label)小任务")
+        recordUndo(label: asSubtaskRelation == nil ? "归入标题为任务" : "归入为子任务")
         let dragged = items.remove(at: fromIdx)
         guard let targetIdx = items.firstIndex(where: { $0.id == targetId }) else {
             items.insert(dragged, at: fromIdx)
@@ -876,10 +899,12 @@ final class TodoStore: ObservableObject {
         let willComplete = !items[idx].subtasks[sIdx].isCompleted
         recordUndo(label: willComplete ? "完成任务" : "取消完成", wasCompletion: willComplete)
         items[idx].subtasks[sIdx].isCompleted.toggle()
-        if willComplete {
-            TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
-        } else {
-            TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: false)
+        if enableSideEffects {
+            if willComplete {
+                TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
+            } else {
+                TaskRewardEngine.shared.cancelCelebration(rollbackLastReward: false)
+            }
         }
         save()
     }
@@ -900,9 +925,9 @@ final class TodoStore: ObservableObject {
         guard let idx = items.firstIndex(where: { $0.id == item.id }),
               let sIdx = items[idx].subtasks.firstIndex(where: { $0.id == subtaskId }),
               items[idx].subtasks[sIdx].notes != normalized else { return }
-        recordUndo(label: "修改任务备注", coalesceNotes: true)
+        recordUndo(label: "修改本行备注", coalesceKey: "step:\(item.id):\(subtaskId)")
         items[idx].subtasks[sIdx].notes = normalized
-        save()
+        scheduleDebouncedSave()
     }
 
     func updateSubtaskHarness(in item: PersonalTodoItem, subtaskId: String, harness: AgentHarness?) {
@@ -920,7 +945,9 @@ final class TodoStore: ObservableObject {
         recordUndo(label: "删除任务")
         let removedLevel = items[idx].subtasks[sIdx].indentLevel
         items[idx].subtasks.remove(at: sIdx)
-        TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
+        if enableSideEffects {
+            TaskReminderManager.shared.dismissAlert(itemId: item.id, subtaskId: subtaskId)
+        }
 
         // Pull directly nested deeper children left by 1 level so no orphan indentation gap remains
         var k = sIdx
@@ -949,7 +976,9 @@ final class TodoStore: ObservableObject {
         guard items.contains(where: { $0.id == item.id }) else { return }
         recordUndo(label: "删除任务")
         items.removeAll { $0.id == item.id }
-        TaskReminderManager.shared.dismissAllAlerts(forItemId: item.id)
+        if enableSideEffects {
+            TaskReminderManager.shared.dismissAllAlerts(forItemId: item.id)
+        }
         save()
     }
 
@@ -960,27 +989,80 @@ final class TodoStore: ObservableObject {
         save()
     }
 
+    /// Immediately triggers any pending debounced note save asynchronously.
+    func flushPendingSave() {
+        guard hasPendingDebouncedSave else { return }
+        debouncedSaveWork?.cancel()
+        debouncedSaveWork = nil
+        hasPendingDebouncedSave = false
+        save()
+    }
+
+    /// Synchronously drains all queued disk writes (called on app termination & in tests).
+    func flushSync() {
+        flushPendingSave()
+        ioQueue.sync {}
+    }
+
     private func load() {
-        if let data = try? Data(contentsOf: storageURL) {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        if let data = try? Data(contentsOf: storageURL), !data.isEmpty {
             if let decoded = try? decoder.decode([PersonalTodoItem].self, from: data) {
                 self.items = decoded
+            } else {
+                // Primary todos.json is corrupted: preserve forensic copy & auto-recover from rolling .bak!
+                let stamp = Int(Date().timeIntervalSince1970)
+                let quarantineURL = storageURL.deletingLastPathComponent()
+                    .appendingPathComponent("todos.json.corrupt-\(stamp)")
+                try? data.write(to: quarantineURL, options: .atomic)
+
+                if let bakData = try? Data(contentsOf: backupURL),
+                   let recovered = try? decoder.decode([PersonalTodoItem].self, from: bakData) {
+                    self.items = recovered
+                }
             }
+        } else if let bakData = try? Data(contentsOf: backupURL),
+                  let recovered = try? decoder.decode([PersonalTodoItem].self, from: bakData) {
+            self.items = recovered
         }
+
         if let pData = try? Data(contentsOf: projectsURL),
            let decodedProjects = try? JSONDecoder().decode([String].self, from: pData) {
             self.customProjects = decodedProjects
         }
     }
 
+    private func scheduleDebouncedSave(delay: TimeInterval = 0.35) {
+        debouncedSaveWork?.cancel()
+        hasPendingDebouncedSave = true
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.debouncedSaveWork = nil
+            self.hasPendingDebouncedSave = false
+            self.save()
+        }
+        debouncedSaveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private func save() {
+        debouncedSaveWork?.cancel()
+        debouncedSaveWork = nil
+        hasPendingDebouncedSave = false
+
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
         guard let data = try? encoder.encode(items) else { return }
         let url = storageURL
+        let bak = backupURL
         ioQueue.async {
+            // Preserve previous known-good todos.json in rolling .bak before atomic swap
+            if let existing = try? Data(contentsOf: url), !existing.isEmpty {
+                try? existing.write(to: bak, options: .atomic)
+            }
             try? data.write(to: url, options: .atomic)
         }
     }

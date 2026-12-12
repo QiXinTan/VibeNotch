@@ -107,7 +107,17 @@ struct NoteCollapsedPreviewPill: View {
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help("备注：\(notes)\n（点击展开编辑）")
+        .help("备注：\(notes)\n（点击展开编辑，右键可一键复制）")
+        .contextMenu {
+            Button("复制本行备注") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(notes, forType: .string)
+                TaskHaptics.toggleFold()
+            }
+            Button("展开编辑备注") {
+                onExpand()
+            }
+        }
     }
 }
 
@@ -116,6 +126,7 @@ struct NoteCollapsedPreviewPill: View {
 struct ExpandableNoteBox: View {
     let placeholder: String
     let committedNotes: String
+    var persistHeightKey: String? = nil
     var autoFocusToken: Int = 0
     let onCommitChange: (String) -> Void
     let onCollapse: () -> Void
@@ -124,6 +135,7 @@ struct ExpandableNoteBox: View {
     @State private var customMinHeight: CGFloat = 18
     @State private var dragStartHeight: CGFloat? = nil
     @State private var isHovered: Bool = false
+    @State private var didJustCopy: Bool = false
     @FocusState private var isFocused: Bool
     @State private var noteKeyMonitor: Any? = nil
 
@@ -131,8 +143,25 @@ struct ExpandableNoteBox: View {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    private func copyAllNotes() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? committedNotes : draft
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        TaskHaptics.toggleFold()
+        didJustCopy = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+            didJustCopy = false
+        }
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
+            RoundedRectangle(cornerRadius: 1)
+                .fill(TerminalColors.amber.opacity(isFocused ? 0.85 : (hasContent ? 0.55 : 0.25)))
+                .frame(width: 2)
+                .padding(.vertical, 1.5)
+
             Image(systemName: "note.text")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundColor(hasContent ? TerminalColors.amber.opacity(0.85) : .white.opacity(0.32))
@@ -149,8 +178,20 @@ struct ExpandableNoteBox: View {
                     onCommitChange(newValue)
                 }
 
-            // Right-side stretch & collapse controls
+            // Right-side copy, stretch & collapse controls
             HStack(spacing: 2) {
+                if hasContent {
+                    Button(action: copyAllNotes) {
+                        Image(systemName: didJustCopy ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(didJustCopy ? TerminalColors.green : .white.opacity(isHovered ? 0.72 : 0.34))
+                            .frame(width: 16, height: 16)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(didJustCopy ? "已复制本行备注" : "一键复制本行全部备注（框内也支持选中 + ⌘C）")
+                }
+
                 // Click to toggle tall/compact, or drag vertically to freely stretch/shrink height!
                 Image(systemName: "arrow.up.and.down")
                     .font(.system(size: 8.5, weight: .semibold))
@@ -160,8 +201,12 @@ struct ExpandableNoteBox: View {
                     .help("上下拖动可自由拉伸备注高度（点击切换紧凑/加高）")
                     .onTapGesture {
                         TaskHaptics.toggleFold()
+                        let nextHeight: CGFloat = customMinHeight > 36 ? 18 : 68
                         withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                            customMinHeight = customMinHeight > 36 ? 18 : 68
+                            customMinHeight = nextHeight
+                        }
+                        if let key = persistHeightKey {
+                            TodoFoldStateStore.shared.setSavedNoteHeight(nextHeight, for: key)
                         }
                     }
                     .highPriorityGesture(
@@ -175,6 +220,9 @@ struct ExpandableNoteBox: View {
                             }
                             .onEnded { _ in
                                 dragStartHeight = nil
+                                if let key = persistHeightKey {
+                                    TodoFoldStateStore.shared.setSavedNoteHeight(customMinHeight, for: key)
+                                }
                             }
                     )
 
@@ -190,7 +238,7 @@ struct ExpandableNoteBox: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("收起备注")
+                .help("收起本行备注")
             }
             .padding(.top, 1)
         }
@@ -219,6 +267,9 @@ struct ExpandableNoteBox: View {
         }
         .onAppear {
             draft = committedNotes
+            if let key = persistHeightKey {
+                customMinHeight = TodoFoldStateStore.shared.savedNoteHeight(for: key, defaultHeight: 18)
+            }
             if autoFocusToken > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                     isFocused = true
@@ -241,6 +292,7 @@ struct ExpandableNoteBox: View {
                 installNoteKeyMonitor()
             } else {
                 removeNoteKeyMonitor()
+                TodoStore.shared.flushPendingSave()
             }
         }
         .onDisappear {
@@ -248,13 +300,17 @@ struct ExpandableNoteBox: View {
             if draft != committedNotes {
                 onCommitChange(draft)
             }
+            TodoStore.shared.flushPendingSave()
         }
     }
 
     private func installNoteKeyMonitor() {
         removeNoteKeyMonitor()
         noteKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.hasMarkedText() {
+            guard let tv = NSApp.keyWindow?.firstResponder as? NSTextView else {
+                return event
+            }
+            if tv.hasMarkedText() {
                 return event
             }
             // Return (36):
@@ -263,10 +319,8 @@ struct ExpandableNoteBox: View {
             if event.keyCode == 36 {
                 let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                 if mods.contains(.shift) {
-                    if let tv = NSApp.keyWindow?.firstResponder as? NSTextView {
-                        tv.insertNewlineIgnoringFieldEditor(nil)
-                        return nil
-                    }
+                    tv.insertNewlineIgnoringFieldEditor(nil)
+                    return nil
                 } else if !mods.contains(.option) {
                     DispatchQueue.main.async {
                         NSApp.keyWindow?.makeFirstResponder(nil)
@@ -402,6 +456,7 @@ private enum StepInsertAnchor: Equatable {
 struct TodoRow: View {
     let item: PersonalTodoItem
     @ObservedObject var todoStore: TodoStore
+    @ObservedObject private var foldStore = TodoFoldStateStore.shared
     let recentProjects: [RecentProject]
     let isCopied: Bool
     var showProjectBadge: Bool = false
@@ -412,11 +467,10 @@ struct TodoRow: View {
     var onCardDragEnded: (() -> Void)? = nil
     var onStepExternalDragChanged: ((String, CGPoint?) -> Void)? = nil
     var onStepExternalDragEnded: ((String) -> Void)? = nil
-    /// Controls inline `+主任务 / +并行 / +串行` task composer
+    /// Controls inline task composer
     @Binding var isExpanded: Bool
-    /// Controls 主题备注 drawer (clicking/focusing a 主题 opens this by default, independent of task composer!)
+    /// Controls THIS row's independent note box (persisted in TodoFoldStateStore)
     @Binding var isTopicNotesOpen: Bool
-    var onFocusTopicTap: (() -> Void)? = nil
     @Binding var isTreeCollapsed: Bool
     let onCopy: () -> Void
 
@@ -424,8 +478,7 @@ struct TodoRow: View {
     @State private var showMainReminderPopover = false
     @State private var topicNoteAutoFocusToken: Int = 0
 
-    // Per-task expandable notes state (independent per 主任务 / 小任务!)
-    @State private var openSubtaskNoteIds: Set<String> = []
+    // Per-task note auto-focus tokens (open/closed state persisted in foldStore.openSubtaskNoteIds!)
     @State private var subtaskNoteAutoFocusTokens: [String: Int] = [:]
 
     // In-place 标题 edit
@@ -437,14 +490,10 @@ struct TodoRow: View {
     // Inline composer state
     @State private var insertAnchor: StepInsertAnchor = .mainTaskAtEnd(lastInsertedMainId: nil)
     @State private var newStepText = ""
-    @State private var newStepRelation: StepRelation = .serial
     @State private var newStepHarness: AgentHarness? = nil
     @State private var disableChildAutoSplit = false
     @FocusState private var isNewStepFocused: Bool
     @State private var composerKeyMonitor: Any? = nil
-
-    // Subtree collapse state
-    @State private var collapsedStepIds: Set<String> = []
 
     // Internal task drag state
     @State private var draggingStepId: String? = nil
@@ -456,7 +505,6 @@ struct TodoRow: View {
     @State private var stepTargetIdx: Int = 0
     @State private var stepDragOffsetY: CGFloat = 0
     @State private var stepNestTargetId: String? = nil
-    @State private var stepNestRelation: StepRelation = .serial
     @State private var stepIndentDeltaPreview: Int = 0
     @State private var settlingStepId: String? = nil
     @State private var settlingStepOffsetY: CGFloat = 0
@@ -508,12 +556,13 @@ struct TodoRow: View {
         guard !newStepText.isEmpty else {
             return ParsedChildPlan(steps: [], detectedRelation: nil)
         }
-        return TaskIntentParser.parseChildInput(newStepText, fallbackRelation: newStepRelation)
+        return TaskIntentParser.parseChildInput(newStepText, fallbackRelation: .serial)
     }
 
+    /// Clean 2-char visual indentation per hierarchy level (`20pt` per level)
     private func leadingIndent(forLevel level: Int) -> CGFloat {
         let clamped = max(0, min(level, PersonalSubtask.maxIndentLevel))
-        return 14 + CGFloat(clamped) * 18
+        return 14 + CGFloat(clamped) * 20
     }
 
     private var composerTargetLevel: Int {
@@ -555,7 +604,7 @@ struct TodoRow: View {
                 }
             }
             visible.append(idx)
-            if collapsedStepIds.contains(step.id) {
+            if foldStore.isStepCollapsed(step.id) {
                 hiddenAboveLevel = step.indentLevel
             }
         }
@@ -651,7 +700,6 @@ struct TodoRow: View {
             stepTargetIdx = visOriginIdx
             stepDragOffsetY = 0
             stepNestTargetId = nil
-            stepNestRelation = .serial
             stepIndentDeltaPreview = 0
             settlingStepId = nil
             settlingStepOffsetY = 0
@@ -724,7 +772,6 @@ struct TodoRow: View {
         }
 
         var hitParentId: String? = nil
-        var hitRel: StepRelation = .serial
         for idx in frozenVisibleStepIds.indices where idx != stepOriginIdx {
             let candidateId = frozenVisibleStepIds[idx]
             guard !draggedSubtreeIds.contains(candidateId) else { continue }
@@ -740,18 +787,16 @@ struct TodoRow: View {
             let edge = min(7.0, vf.height * 0.24)
             if location.y >= vf.minY + edge && location.y <= vf.maxY - edge {
                 hitParentId = candidateId
-                hitRel = (location.x < vf.midX) ? .parallel : .serial
                 break
             }
         }
 
-        if stepNestTargetId != hitParentId || (hitParentId != nil && stepNestRelation != hitRel) {
+        if stepNestTargetId != hitParentId {
             if hitParentId != nil {
                 TaskHaptics.toggleFold()
             }
             withAnimation(.easeInOut(duration: 0.12)) {
                 stepNestTargetId = hitParentId
-                stepNestRelation = hitRel
             }
         }
 
@@ -779,7 +824,6 @@ struct TodoRow: View {
         guard let activeId = draggingStepId else { return }
         let wasExternal = isDraggingStepExternally
         let nestParentId = stepNestTargetId
-        let nestRel = stepNestRelation
         let originIdx = stepOriginIdx
         let targetIdx = stepTargetIdx
         let dy = stepDragOffsetY
@@ -818,12 +862,12 @@ struct TodoRow: View {
             }
             TaskHaptics.toggleFold()
             withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                collapsedStepIds.remove(nestParentId)
+                foldStore.setStepCollapsed(nestParentId, collapsed: false)
                 todoStore.nestSubtaskUnderParent(
                     in: item,
                     draggedStepId: activeId,
                     targetParentStepId: nestParentId,
-                    relation: nestRel
+                    relation: .serial
                 )
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
@@ -880,11 +924,12 @@ struct TodoRow: View {
         VStack(alignment: .leading, spacing: 0) {
             anchoredHeaderRow
 
-            // 主题专属可伸缩备注抽屉（聚焦主题点击默认打开，随时输入自动保存，绝不阻塞拖拽或加任务！）
+            // 本行专属独立备注框（仅针对此行任务生效，与下属任务折叠/展开互不干扰！）
             SmoothAccordion(isExpanded: isTopicNotesOpen && !isDraggingCard) {
                 ExpandableNoteBox(
-                    placeholder: "填写主题备注（随时输入自动保存 · Shift+回车换行）…",
+                    placeholder: "填写本行备注（仅针对此行 · Shift+回车换行）…",
                     committedNotes: item.notes,
+                    persistHeightKey: "topic:\(item.id)",
                     autoFocusToken: topicNoteAutoFocusToken,
                     onCommitChange: { updated in
                         todoStore.updateNotes(item, notes: updated)
@@ -906,7 +951,7 @@ struct TodoRow: View {
             }
 
             if !item.subtasks.isEmpty {
-                SmoothAccordion(isExpanded: !isTreeCollapsed, unclipWhenSettled: true) {
+                SmoothAccordion(isExpanded: !isTreeCollapsed) {
                     linkedStepsList
                 }
             }
@@ -997,14 +1042,6 @@ struct TodoRow: View {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 disableChildAutoSplit = false
-                return
-            }
-            if isComposerAddingIndentedSubtask,
-               let detected = TaskIntentParser.detectSingleStepIntent(trimmed),
-               detected != newStepRelation {
-                withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                    newStepRelation = detected
-                }
             }
         }
         .onDisappear {
@@ -1030,42 +1067,100 @@ struct TodoRow: View {
     private func installComposerKeyMonitor() {
         removeComposerKeyMonitor()
         composerKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.hasMarkedText() {
+            guard let tv = NSApp.keyWindow?.firstResponder as? NSTextView else {
                 return event
             }
+            if tv.hasMarkedText() {
+                return event
+            }
+            // Tab (48): 纯缩进层级调节 — Tab 向右缩进一级（下级），Shift+Tab 向左退回一级（上级）
             if event.keyCode == 48 {
                 let isShift = event.modifierFlags.contains(.shift)
                 DispatchQueue.main.async {
-                    if isComposerAddingIndentedSubtask {
-                        if isShift {
-                            TaskHaptics.toggleFold()
-                            withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
-                                insertAnchor = .mainTaskAtEnd(lastInsertedMainId: nil)
-                            }
-                        } else {
-                            TaskHaptics.toggleFold()
-                            withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
-                                newStepRelation = (newStepRelation == .serial) ? .parallel : .serial
-                            }
-                        }
-                    } else if !isShift, let lastMain = item.subtasks.last(where: { $0.indentLevel == 0 }) {
-                        TaskHaptics.toggleFold()
-                        withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
-                            insertAnchor = .childUnderParent(parentId: lastMain.id, lastInsertedSiblingId: nil, childLevel: 1)
-                            newStepRelation = .serial
-                        }
-                    }
-                }
-                return nil
-            }
-            if event.keyCode == 36 && event.modifierFlags.contains(.shift) && isComposerAddingIndentedSubtask {
-                DispatchQueue.main.async {
-                    let opposite: StepRelation = (newStepRelation == .serial) ? .parallel : .serial
-                    submitNewStep(forcedRelation: opposite)
+                    adjustComposerIndent(delta: isShift ? -1 : 1)
                 }
                 return nil
             }
             return event
+        }
+    }
+
+    private func adjustComposerIndent(delta: Int) {
+        let steps = item.subtasks
+        if delta > 0 {
+            switch insertAnchor {
+            case .mainTaskAtEnd(let lastMainId):
+                let prevStep: PersonalSubtask? = {
+                    if let lid = lastMainId, let found = steps.first(where: { $0.id == lid }) {
+                        return found
+                    }
+                    return steps.last(where: { $0.indentLevel == 0 }) ?? steps.last
+                }()
+                guard let parent = prevStep, parent.indentLevel < PersonalSubtask.maxIndentLevel else { return }
+                TaskHaptics.toggleFold()
+                foldStore.setStepCollapsed(parent.id, collapsed: false)
+                withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
+                    insertAnchor = .childUnderParent(
+                        parentId: parent.id,
+                        lastInsertedSiblingId: nil,
+                        childLevel: parent.indentLevel + 1
+                    )
+                }
+
+            case .childUnderParent(let parentId, let lastSibId, let childLevel):
+                let prevStep: PersonalSubtask? = {
+                    if let sid = lastSibId, let found = steps.first(where: { $0.id == sid }) {
+                        return found
+                    }
+                    if let pIdx = steps.firstIndex(where: { $0.id == parentId }) {
+                        let endIdx = subtreeEndIndex(at: pIdx, in: steps)
+                        if endIdx > pIdx {
+                            return steps[(pIdx + 1)...endIdx].last(where: { $0.indentLevel == childLevel })
+                        }
+                    }
+                    return nil
+                }()
+                guard let newParent = prevStep, newParent.indentLevel < PersonalSubtask.maxIndentLevel else { return }
+                TaskHaptics.toggleFold()
+                foldStore.setStepCollapsed(newParent.id, collapsed: false)
+                withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
+                    insertAnchor = .childUnderParent(
+                        parentId: newParent.id,
+                        lastInsertedSiblingId: nil,
+                        childLevel: newParent.indentLevel + 1
+                    )
+                }
+            }
+        } else {
+            guard case .childUnderParent(let parentId, _, let childLevel) = insertAnchor else { return }
+            TaskHaptics.toggleFold()
+            if childLevel <= 1 {
+                withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
+                    insertAnchor = .mainTaskAtEnd(lastInsertedMainId: parentId)
+                }
+            } else if let pIdx = steps.firstIndex(where: { $0.id == parentId }) {
+                let targetParentLevel = childLevel - 2
+                var grandParentId: String? = nil
+                if pIdx > 0 {
+                    for scan in stride(from: pIdx - 1, through: 0, by: -1) {
+                        if steps[scan].indentLevel == targetParentLevel {
+                            grandParentId = steps[scan].id
+                            break
+                        }
+                    }
+                }
+                withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
+                    if let gpId = grandParentId {
+                        insertAnchor = .childUnderParent(
+                            parentId: gpId,
+                            lastInsertedSiblingId: parentId,
+                            childLevel: childLevel - 1
+                        )
+                    } else {
+                        insertAnchor = .mainTaskAtEnd(lastInsertedMainId: nil)
+                    }
+                }
+            }
         }
     }
 
@@ -1085,7 +1180,7 @@ struct TodoRow: View {
         }
         let trimmedStep = newStepText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedStep.isEmpty {
-            commitStepDraft(trimmedStep, forcedRelation: nil)
+            commitStepDraft(trimmedStep)
             newStepText = ""
             disableChildAutoSplit = false
         }
@@ -1120,13 +1215,25 @@ struct TodoRow: View {
         }
     }
 
+    private func toggleTopicSubtasksFold() {
+        TaskHaptics.toggleFold()
+        if !isTreeCollapsed {
+            if isExpanded {
+                isExpanded = false
+            }
+            isTreeCollapsed = true
+        } else {
+            isTreeCollapsed = false
+        }
+    }
+
     private func toggleSubtaskNotes(for step: PersonalSubtask) {
         TaskHaptics.toggleFold()
-        if openSubtaskNoteIds.contains(step.id) {
+        if foldStore.isSubtaskNoteOpen(step.id) {
             NSApp.keyWindow?.makeFirstResponder(nil)
-            openSubtaskNoteIds.remove(step.id)
+            foldStore.setSubtaskNoteOpen(step.id, open: false)
         } else {
-            openSubtaskNoteIds.insert(step.id)
+            foldStore.setSubtaskNoteOpen(step.id, open: true)
             if step.notes.isEmpty {
                 subtaskNoteAutoFocusTokens[step.id, default: 0] &+= 1
             }
@@ -1136,7 +1243,7 @@ struct TodoRow: View {
     private func openMainTaskComposerAtEnd() {
         let trimmed = newStepText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            commitStepDraft(trimmed, forcedRelation: nil)
+            commitStepDraft(trimmed)
             newStepText = ""
         }
         isTreeCollapsed = false
@@ -1150,17 +1257,16 @@ struct TodoRow: View {
         }
     }
 
-    private func openIndentedSubtaskComposer(under parentStep: PersonalSubtask, relation: StepRelation) {
+    private func openIndentedSubtaskComposer(under parentStep: PersonalSubtask) {
         let trimmed = newStepText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
-            commitStepDraft(trimmed, forcedRelation: nil)
+            commitStepDraft(trimmed)
             newStepText = ""
         }
         isTreeCollapsed = false
-        collapsedStepIds.remove(parentStep.id)
+        foldStore.setStepCollapsed(parentStep.id, collapsed: false)
         let targetLevel = min(parentStep.indentLevel + 1, PersonalSubtask.maxIndentLevel)
         insertAnchor = .childUnderParent(parentId: parentStep.id, lastInsertedSiblingId: nil, childLevel: targetLevel)
-        newStepRelation = relation
         disableChildAutoSplit = false
         isExpanded = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -1170,7 +1276,7 @@ struct TodoRow: View {
         }
     }
 
-    private func commitStepDraft(_ raw: String, forcedRelation: StepRelation?) {
+    private func commitStepDraft(_ raw: String) {
         switch insertAnchor {
         case .mainTaskAtEnd(let lastMainId):
             let createdId = todoStore.addMainTasksUnderTitle(
@@ -1179,24 +1285,19 @@ struct TodoRow: View {
                 harness: newStepHarness,
                 afterMainStepId: lastMainId
             )
+            // 回车连加默认保持同一层级（不继续缩进 = 并行）
             if let createdId {
                 insertAnchor = .mainTaskAtEnd(lastInsertedMainId: createdId)
             }
 
         case .childUnderParent(let parentId, let lastSibId, let childLevel):
-            let effectiveRel = forcedRelation ?? newStepRelation
-            let parsed = TaskIntentParser.parseChildInput(raw, fallbackRelation: effectiveRel)
+            let parsed = TaskIntentParser.parseChildInput(raw, fallbackRelation: .serial)
             let drafts: [ParsedSubstepDraft]
             if parsed.isMultiStep && parsed.isExplicitSyntax && !disableChildAutoSplit {
-                if let forced = forcedRelation {
-                    drafts = parsed.steps.map { ParsedSubstepDraft(title: $0.title, relation: forced) }
-                } else {
-                    drafts = parsed.steps
-                }
+                drafts = parsed.steps
             } else {
                 let cleanedTitle = parsed.steps.first?.title ?? raw
-                let rel = forcedRelation ?? (parsed.detectedRelation ?? newStepRelation)
-                drafts = [ParsedSubstepDraft(title: cleanedTitle, relation: rel)]
+                drafts = [ParsedSubstepDraft(title: cleanedTitle, relation: .serial)]
             }
 
             let createdId = todoStore.addIndentedChildSubtasks(
@@ -1207,6 +1308,7 @@ struct TodoRow: View {
                 drafts: drafts,
                 harness: newStepHarness
             )
+            // 回车连加默认保持同一缩进层级（不继续缩进 = 并行）
             if let createdId {
                 insertAnchor = .childUnderParent(
                     parentId: parentId,
@@ -1217,7 +1319,7 @@ struct TodoRow: View {
         }
     }
 
-    private func submitNewStep(forcedRelation: StepRelation? = nil) {
+    private func submitNewStep() {
         let trimmed = newStepText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
@@ -1226,7 +1328,7 @@ struct TodoRow: View {
             return
         }
         withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-            commitStepDraft(trimmed, forcedRelation: forcedRelation)
+            commitStepDraft(trimmed)
         }
         newStepText = ""
         disableChildAutoSplit = false
@@ -1561,22 +1663,34 @@ struct TodoRow: View {
                             startInlineTitleEdit()
                         },
                         onSingleTap: {
-                            // 聚焦主题（点击）：默认打开/收起该主题备注（双击时自动无感回滚，毫不影响双击改名！）
+                            // 有下属任务时：单点标题直接伸缩展开/收起下属任务树（与右侧 ⌄、项目分组和子任务树一致，且不干扰本行独立备注）；
+                            // 无下属任务时：单点仅收起已打开的输入框；双击改名时自动无感回滚！
                             guard !isDraggingCard && !didJustDragCard && draggingStepId == nil && !isMainCompleting && !isMainDeletingSlash else { return }
-                            TaskHaptics.toggleFold()
-                            let prevOpen = isTopicNotesOpen
-                            lastSingleTapAt = Date()
-                            lastSingleTapRevert = {
-                                var t = Transaction()
-                                t.disablesAnimations = true
-                                withTransaction(t) {
-                                    isTopicNotesOpen = prevOpen
+                            if !item.subtasks.isEmpty {
+                                let prevCollapsed = isTreeCollapsed
+                                let prevExpanded = isExpanded
+                                lastSingleTapAt = Date()
+                                lastSingleTapRevert = {
+                                    var t = Transaction()
+                                    t.disablesAnimations = true
+                                    withTransaction(t) {
+                                        isTreeCollapsed = prevCollapsed
+                                        isExpanded = prevExpanded
+                                    }
                                 }
-                            }
-                            if let onFocusTopicTap {
-                                onFocusTopicTap()
-                            } else {
-                                isTopicNotesOpen.toggle()
+                                toggleTopicSubtasksFold()
+                            } else if isExpanded {
+                                TaskHaptics.toggleFold()
+                                let prevExpanded = isExpanded
+                                lastSingleTapAt = Date()
+                                lastSingleTapRevert = {
+                                    var t = Transaction()
+                                    t.disablesAnimations = true
+                                    withTransaction(t) {
+                                        isExpanded = prevExpanded
+                                    }
+                                }
+                                isExpanded = false
                             }
                         }
                     )
@@ -1587,7 +1701,7 @@ struct TodoRow: View {
     @ViewBuilder
     private var headerTrailingControls: some View {
         HStack(spacing: 3.5) {
-            // 主题备注预览胶囊（收起且有内容时显示）或备注开关按钮
+            // 本行专属备注预览胶囊（收起且有内容时显示）或备注开关按钮
             if !item.notes.isEmpty && !isTopicNotesOpen && !isEditingTitle && mainHoldHint == nil && !isMainCompleting {
                 NoteCollapsedPreviewPill(notes: item.notes, maxChars: isHovered ? 6 : 10) {
                     TaskHaptics.toggleFold()
@@ -1601,7 +1715,7 @@ struct TodoRow: View {
                         .frame(width: 18, height: 18)
                 }
                 .buttonStyle(.plain)
-                .help(isTopicNotesOpen ? "收起主题备注" : "展开/填写主题备注")
+                .help(isTopicNotesOpen ? "收起本行备注" : "展开/填写本行备注")
             }
 
             if let reminderAt = item.reminderAt, !item.isCompleted, !isMainCompleting, !isEditingTitle {
@@ -1665,7 +1779,7 @@ struct TodoRow: View {
                         HStack(spacing: 2) {
                             Image(systemName: "plus")
                                 .font(.system(size: 8.5, weight: .bold))
-                            Text("主任务")
+                            Text("子任务")
                                 .font(.system(size: 9.5, weight: .semibold))
                         }
                         .foregroundColor(.white.opacity(0.9))
@@ -1675,7 +1789,7 @@ struct TodoRow: View {
                         .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("在此标题末尾添加主任务")
+                    .help("在此任务下添加子任务（默认缩进；回车连加同级）")
                 }
 
                 Button(action: startInlineTitleEdit) {
@@ -1700,31 +1814,26 @@ struct TodoRow: View {
             }
 
             if !item.subtasks.isEmpty && !isEditingTitle {
-                Button {
-                    TaskHaptics.toggleFold()
-                    if !isTreeCollapsed && isExpanded {
-                        isExpanded = false
-                    }
-                    isTreeCollapsed.toggle()
-                } label: {
+                Button(action: toggleTopicSubtasksFold) {
                     HStack(spacing: 2.5) {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 7.5, weight: .bold))
                             .rotationEffect(.degrees(isTreeCollapsed ? -90 : 0))
-                            .animation(.spring(response: 0.26, dampingFraction: 0.88), value: isTreeCollapsed)
+                            .animation(.spring(response: 0.22, dampingFraction: 0.88), value: isTreeCollapsed)
                         if isTreeCollapsed || !isHovered {
                             Text(progressBadgeText)
                                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
                         }
                     }
                     .foregroundColor(.white.opacity(isTreeCollapsed ? 0.72 : 0.45))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
                     .background(Color.white.opacity(isTreeCollapsed ? 0.11 : 0.05))
                     .clipShape(Capsule())
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(isTreeCollapsed ? "展开此标题下的任务" : "收起此标题下的任务")
+                .help(isTreeCollapsed ? "展开下属任务" : "收起下属任务")
             } else if !isHovered && !isEditingTitle && !item.isCompleted {
                 Button {
                     TaskHaptics.toggleFold()
@@ -1736,24 +1845,20 @@ struct TodoRow: View {
                         .frame(width: 18, height: 18)
                 }
                 .buttonStyle(.plain)
-                .help("在此标题末尾添加主任务")
+                .help("在此任务下添加子任务")
             }
         }
     }
 
     @ViewBuilder
     private var headerContextMenuItems: some View {
-        Button("在末尾添加主任务") { openMainTaskComposerAtEnd() }
-        Button(isTopicNotesOpen ? "收起主题备注" : "展开/填写主题备注") {
+        Button("添加下属子任务（默认缩进）") { openMainTaskComposerAtEnd() }
+        Button(isTopicNotesOpen ? "收起本行备注" : "展开/填写本行备注") {
             toggleTopicNotesFromButton()
         }
         if !item.subtasks.isEmpty {
             Button(isTreeCollapsed ? "展开下属任务" : "收起下属任务") {
-                TaskHaptics.toggleFold()
-                if !isTreeCollapsed && isExpanded {
-                    isExpanded = false
-                }
-                isTreeCollapsed.toggle()
+                toggleTopicSubtasksFold()
             }
         }
         Divider()
@@ -1817,7 +1922,7 @@ struct TodoRow: View {
         .scaleEffect(mainRowScale)
         .animation(.spring(response: 0.22, dampingFraction: 0.72), value: mainRowScale)
         .simultaneousGesture(
-            DragGesture(minimumDistance: 6, coordinateSpace: .named("todoListSpace"))
+            DragGesture(minimumDistance: 10, coordinateSpace: .named("todoListSpace"))
                 .onChanged { value in
                     guard !isEditingTitle, !isMainCompleting, !isMainDeletingSlash, draggingStepId == nil, onCardDragChanged != nil else { return }
                     didJustDragCard = true
@@ -1839,9 +1944,9 @@ struct TodoRow: View {
     private func splittablePlanBanner(_ plan: ParsedTaskPlan) -> some View {
         HStack(spacing: 6) {
             Circle()
-                .fill(plan.primaryKind == .serial ? TerminalColors.amber : TerminalColors.blue)
+                .fill(TerminalColors.amber)
                 .frame(width: 5, height: 5)
-            Text("可拆分为标题 + \(plan.steps.count) 条\(plan.primaryKind.label)小任务")
+            Text("可拆分为标题 + \(plan.steps.count) 条子任务")
                 .font(.system(size: 10.5))
                 .foregroundColor(.white.opacity(0.62))
             Spacer()
@@ -1853,10 +1958,10 @@ struct TodoRow: View {
             } label: {
                 Text("一键拆分")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(plan.primaryKind == .serial ? TerminalColors.amber : TerminalColors.blue)
+                    .foregroundColor(TerminalColors.amber)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background((plan.primaryKind == .serial ? TerminalColors.amber : TerminalColors.blue).opacity(0.14))
+                    .background(TerminalColors.amber.opacity(0.14))
                     .clipShape(Capsule())
             }
             .buttonStyle(.plain)
@@ -1884,22 +1989,22 @@ struct TodoRow: View {
             ForEach(Array(steps.enumerated()), id: \.element.id) { idx, step in
                 let isStepVisible = visibleSet.contains(step.id)
                 let subCount = childSubtreeCount(at: idx, in: steps)
-                let isSubtreeCollapsed = collapsedStepIds.contains(step.id)
+                let isSubtreeCollapsed = foldStore.isStepCollapsed(step.id)
                 let isDraggingThisStep = draggingStepId == step.id
-                let nestHighlightRel: StepRelation? = (stepNestTargetId == step.id) ? stepNestRelation : nil
+                let isNestTarget = (stepNestTargetId == step.id)
                 let previewOutdentToLevel: Int? = (isDraggingThisStep && stepIndentDeltaPreview != 0)
                     ? max(0, min(step.indentLevel + stepIndentDeltaPreview, PersonalSubtask.maxIndentLevel))
                     : nil
 
                 Group {
                     if step.indentLevel >= 1 {
-                        SmoothAccordion(isExpanded: isStepVisible, unclipWhenSettled: true) {
+                        SmoothAccordion(isExpanded: isStepVisible) {
                             makeStepRow(
                                 step: step,
                                 subCount: subCount,
                                 isSubtreeCollapsed: isSubtreeCollapsed,
                                 isDraggingThisStep: isDraggingThisStep,
-                                nestHighlightRelation: nestHighlightRel,
+                                isNestTarget: isNestTarget,
                                 previewLevel: previewOutdentToLevel
                             )
                         }
@@ -1909,13 +2014,13 @@ struct TodoRow: View {
                             subCount: subCount,
                             isSubtreeCollapsed: isSubtreeCollapsed,
                             isDraggingThisStep: isDraggingThisStep,
-                            nestHighlightRelation: nestHighlightRel,
+                            isNestTarget: isNestTarget,
                             previewLevel: previewOutdentToLevel
                         )
                     }
                 }
                 .offset(
-                    x: isDraggingThisStep && !isDraggingStepExternally ? CGFloat(stepIndentDeltaPreview) * 16 : 0,
+                    x: isDraggingThisStep && !isDraggingStepExternally ? CGFloat(stepIndentDeltaPreview) * 20 : 0,
                     y: visualOffsetForStep(step.id)
                 )
                 .transaction { tx in
@@ -1948,11 +2053,11 @@ struct TodoRow: View {
         subCount: Int,
         isSubtreeCollapsed: Bool,
         isDraggingThisStep: Bool,
-        nestHighlightRelation: StepRelation?,
+        isNestTarget: Bool,
         previewLevel: Int?
     ) -> some View {
         let indent = leadingIndent(forLevel: step.indentLevel)
-        let isTaskNotesOpen = openSubtaskNoteIds.contains(step.id)
+        let isTaskNotesOpen = foldStore.isSubtaskNoteOpen(step.id)
 
         return VStack(alignment: .leading, spacing: 0) {
             LinkedStepRow(
@@ -1964,15 +2069,11 @@ struct TodoRow: View {
                 isDragging: isDraggingThisStep,
                 isDraggingExternally: isDraggingThisStep && isDraggingStepExternally,
                 externalFloatingBanner: isDraggingThisStep ? externalStepFloatingBanner : nil,
-                nestHighlightRelation: nestHighlightRelation,
+                isNestTarget: isNestTarget,
                 previewTargetLevel: previewLevel,
                 suppressTap: didJustDragStep || draggingStepId != nil,
                 onToggleSubtreeCollapse: {
-                    if isSubtreeCollapsed {
-                        collapsedStepIds.remove(step.id)
-                    } else {
-                        collapsedStepIds.insert(step.id)
-                    }
+                    foldStore.toggleStep(step.id)
                 },
                 onToggleTaskNotes: {
                     toggleSubtaskNotes(for: step)
@@ -1988,20 +2089,14 @@ struct TodoRow: View {
                         todoStore.toggleSubtask(in: item, subtaskId: step.id)
                     }
                 },
-                onToggleRelation: {
+                onAddIndentedChild: {
+                    TaskHaptics.toggleFold()
+                    openIndentedSubtaskComposer(under: step)
+                },
+                onAdjustIndent: { delta in
                     TaskHaptics.toggleFold()
                     withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                        todoStore.toggleSubtaskRelation(in: item, subtaskId: step.id)
-                    }
-                },
-                onAddIndentedChild: { rel in
-                    TaskHaptics.toggleFold()
-                    openIndentedSubtaskComposer(under: step, relation: rel)
-                },
-                onAdjustIndent: { delta, rel in
-                    TaskHaptics.toggleFold()
-                    withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
-                        todoStore.adjustSubtaskIndent(in: item, subtaskId: step.id, delta: delta, preferredRelation: rel)
+                        todoStore.adjustSubtaskIndent(in: item, subtaskId: step.id, delta: delta, preferredRelation: nil)
                     }
                 },
                 onDetachToMain: {
@@ -2021,27 +2116,28 @@ struct TodoRow: View {
                 },
                 onDelete: {
                     withAnimation(.easeOut(duration: 0.15)) {
-                        collapsedStepIds.remove(step.id)
-                        openSubtaskNoteIds.remove(step.id)
+                        foldStore.setStepCollapsed(step.id, collapsed: false)
+                        foldStore.setSubtaskNoteOpen(step.id, open: false)
                         todoStore.deleteSubtask(in: item, subtaskId: step.id)
                     }
                 }
             )
 
-            // 任务专属可伸缩备注框（放在行 DragGesture 外部，选字/拉伸/输入互不干扰！）
+            // 本行专属可伸缩备注框（仅针对此行任务生效，放于行 DragGesture 外部，选字/拉伸/输入互不干扰！）
             SmoothAccordion(isExpanded: isTaskNotesOpen && !isDraggingThisStep) {
                 ExpandableNoteBox(
-                    placeholder: "填写任务备注（随时输入自动保存 · Shift+回车换行）…",
+                    placeholder: "填写本行备注（仅针对此行 · Shift+回车换行）…",
                     committedNotes: step.notes,
+                    persistHeightKey: "step:\(step.id)",
                     autoFocusToken: subtaskNoteAutoFocusTokens[step.id] ?? 0,
                     onCommitChange: { updated in
                         todoStore.updateSubtaskNotes(in: item, subtaskId: step.id, notes: updated)
                     },
                     onCollapse: {
-                        openSubtaskNoteIds.remove(step.id)
+                        foldStore.setSubtaskNoteOpen(step.id, open: false)
                     }
                 )
-                .padding(.leading, indent + 16)
+                .padding(.leading, indent + 17)
                 .padding(.trailing, 4)
                 .padding(.top, 1.5)
                 .padding(.bottom, 3)
@@ -2057,37 +2153,20 @@ struct TodoRow: View {
         .padding(.bottom, 2)
     }
 
-    // MARK: - Context-Aware Inline Composer
+    // MARK: - Pure Indentation Inline Composer (默认缩进 2 格；回车连加保持同级不继续缩进)
 
     private var inlineStepComposer: some View {
         let isIndentedSub = isComposerAddingIndentedSubtask
-        let accentColor: Color = isIndentedSub
-            ? (newStepRelation == .serial ? TerminalColors.amber : TerminalColors.blue)
-            : Color.white
 
         return VStack(alignment: .leading, spacing: 3.5) {
             HStack(spacing: 5) {
-                if isIndentedSub {
-                    HStack(spacing: 2) {
-                        relationToggleButton(.parallel)
-                        relationToggleButton(.serial)
-                    }
-                    .padding(2)
-                    .background(Color.white.opacity(0.06))
-                    .clipShape(Capsule())
-                } else {
-                    Image(systemName: "circle")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.45))
-                        .padding(.leading, 2)
-                }
+                Image(systemName: "circle")
+                    .font(.system(size: isIndentedSub ? 11 : 11.5))
+                    .foregroundColor(.white.opacity(0.45))
+                    .padding(.leading, 2)
 
                 TextField(
-                    isIndentedSub
-                        ? (newStepRelation == .serial
-                            ? "添加串行小任务，回车连加（Tab 切并行）…"
-                            : "添加并行小任务，回车连加（Tab 切串行）…")
-                        : "添加此标题下的主任务（排在最后，回车连加）…",
+                    "添加子任务（回车连加同级 · Tab 缩进 · Shift+Tab 退回）…",
                     text: $newStepText
                 )
                 .textFieldStyle(.plain)
@@ -2126,7 +2205,7 @@ struct TodoRow: View {
                             .foregroundColor(.black)
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2.5)
-                            .background(accentColor.opacity(0.92))
+                            .background(Color.white.opacity(0.92))
                             .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -2150,13 +2229,13 @@ struct TodoRow: View {
             .background(Color.white.opacity(0.065))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(accentColor.opacity(isIndentedSub ? 0.36 : 0.18), lineWidth: 0.8)
+                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.8)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8))
 
             if isIndentedSub && liveChildPlan.isMultiStep && liveChildPlan.isExplicitSyntax && !disableChildAutoSplit {
                 HStack(spacing: 6) {
-                    Text("回车将自动拆分 \(liveChildPlan.steps.count) 条小任务")
+                    Text("回车将自动拆分 \(liveChildPlan.steps.count) 条子任务")
                         .font(.system(size: 10))
                         .foregroundColor(.white.opacity(0.55))
                     Spacer()
@@ -2173,32 +2252,6 @@ struct TodoRow: View {
         .padding(.leading, leadingIndent(forLevel: composerTargetLevel))
         .padding(.vertical, 2)
     }
-
-    private func relationToggleButton(_ relation: StepRelation) -> some View {
-        let selected = newStepRelation == relation
-        let tint: Color = relation == .serial ? TerminalColors.amber : TerminalColors.blue
-        return Button {
-            TaskHaptics.toggleFold()
-            withAnimation(.spring(response: 0.20, dampingFraction: 0.86)) {
-                newStepRelation = relation
-            }
-            isNewStepFocused = true
-        } label: {
-            HStack(spacing: 2) {
-                Text(relation.symbol)
-                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                Text(relation.label)
-                    .font(.system(size: 9.5, weight: selected ? .bold : .medium))
-            }
-            .foregroundColor(selected ? .black : .white.opacity(0.55))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(selected ? tint : Color.clear)
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .help(relation == .serial ? "串行小任务（按 Tab 快速切换）" : "并行小任务（按 Tab 快速切换）")
-    }
 }
 
 // MARK: - Task Row Under 标题（主任务 level 0 & 自动缩进串/并行小任务 level >= 1，均支持独立可伸缩备注）
@@ -2212,7 +2265,7 @@ struct LinkedStepRow: View {
     let isDragging: Bool
     let isDraggingExternally: Bool
     let externalFloatingBanner: String?
-    let nestHighlightRelation: StepRelation?
+    let isNestTarget: Bool
     let previewTargetLevel: Int?
     let suppressTap: Bool
     let onToggleSubtreeCollapse: () -> Void
@@ -2220,9 +2273,8 @@ struct LinkedStepRow: View {
     let onStepDragChanged: (CGPoint, CGPoint) -> Void
     let onStepDragEnded: () -> Void
     let onToggleComplete: () -> Void
-    let onToggleRelation: () -> Void
-    let onAddIndentedChild: (StepRelation) -> Void
-    let onAdjustIndent: (Int, StepRelation?) -> Void
+    let onAddIndentedChild: () -> Void
+    let onAdjustIndent: (Int) -> Void
     let onDetachToMain: () -> Void
     let onUpdateTitle: (String) -> Void
     let onUpdateHarness: (AgentHarness?) -> Void
@@ -2271,14 +2323,10 @@ struct LinkedStepRow: View {
         return 1.0
     }
 
-    private var relationTint: Color {
-        step.relation == .serial ? TerminalColors.amber : TerminalColors.blue
-    }
-
     private var checkboxColor: Color {
         if step.isCompleted || isStepCompleting { return TerminalColors.green }
-        if !isIndentedSubtask { return .white.opacity(0.50) }
-        return step.relation == .parallel ? TerminalColors.blue.opacity(0.75) : TerminalColors.amber.opacity(0.78)
+        if !isIndentedSubtask { return .white.opacity(0.52) }
+        return .white.opacity(max(0.32, 0.48 - Double(step.indentLevel) * 0.04))
     }
 
     private func startStepInlineEdit() {
@@ -2439,7 +2487,7 @@ struct LinkedStepRow: View {
     @ViewBuilder
     private var stepLeadingControls: some View {
         DragGripDots(opacity: (isHovered || isDragging) ? 0.52 : 0.16)
-            .help("拖动排序 · 拖到其他任务上自动缩进为「∥并行 / ↳串行」小任务 · 左拉减少缩进")
+            .help("拖动排序 · 拖到其他任务上自动缩进为下级子任务 · 左拉减少缩进")
             .highPriorityGesture(
                 DragGesture(minimumDistance: 2, coordinateSpace: .named("todoListSpace"))
                     .onChanged { value in
@@ -2451,24 +2499,6 @@ struct LinkedStepRow: View {
                         onStepDragEnded()
                     }
             )
-
-        if isIndentedSubtask {
-            Button(action: onToggleRelation) {
-                Text(step.relation == .serial ? "↳串行" : "∥并行")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundColor(step.isCompleted ? relationTint.opacity(0.45) : relationTint)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background(relationTint.opacity(step.isCompleted ? 0.06 : 0.15))
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(relationTint.opacity(0.28), lineWidth: 0.7)
-                    )
-                    .clipShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(step.relation == .serial ? "当前为串行小任务 · 点击一键切换为「∥ 并行」" : "当前为并行小任务 · 点击一键切换为「↳ 串行」")
-        }
 
         HoldToCompleteCheckbox(
             isCompleted: step.isCompleted,
@@ -2654,7 +2684,7 @@ struct LinkedStepRow: View {
 
     @ViewBuilder
     private var stepIdleTrailingItems: some View {
-        // 任务备注摘要胶囊（收起且有内容时常驻）或悬停备注开关按钮
+        // 本行备注摘要胶囊（收起且有内容时常驻）或悬停备注开关按钮
         if !step.notes.isEmpty && !isTaskNotesOpen && !isEditing && stepHoldHint == nil && !isStepCompleting {
             NoteCollapsedPreviewPill(notes: step.notes, maxChars: isHovered ? 5 : 8) {
                 onToggleTaskNotes()
@@ -2667,7 +2697,7 @@ struct LinkedStepRow: View {
                     .frame(width: 16, height: 17)
             }
             .buttonStyle(.plain)
-            .help(isTaskNotesOpen ? "收起任务备注" : "展开/填写此任务备注")
+            .help(isTaskNotesOpen ? "收起本行备注" : "展开/填写本行备注")
         }
 
         if let reminderAt = step.reminderAt, !step.isCompleted, !isStepCompleting, !isEditing {
@@ -2724,33 +2754,16 @@ struct LinkedStepRow: View {
 
         if (isHovered || stepDeleteProgress > 0 || isStepDeletingSlash || stepHoldHint == .delete) && !isEditing {
             if !step.isCompleted && stepDeleteProgress == 0 && !isStepDeletingSlash && step.indentLevel < PersonalSubtask.maxIndentLevel {
-                Button {
-                    onAddIndentedChild(.parallel)
-                } label: {
-                    Text("+并行")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(TerminalColors.blue)
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1.5)
-                        .background(TerminalColors.blue.opacity(0.14))
-                        .clipShape(Capsule())
+                Button(action: onAddIndentedChild) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.white.opacity(0.84))
+                        .frame(width: 18, height: 18)
+                        .background(Color.white.opacity(0.10))
+                        .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("在此任务下添加并行小任务（自动缩进）")
-
-                Button {
-                    onAddIndentedChild(.serial)
-                } label: {
-                    Text("+串行")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(TerminalColors.amber)
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1.5)
-                        .background(TerminalColors.amber.opacity(0.14))
-                        .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .help("在此任务下添加串行小任务（自动缩进）")
+                .help("在此任务下添加下级子任务（默认缩进；回车连加同级）")
             }
 
             HoldToDeleteButton(
@@ -2772,20 +2785,21 @@ struct LinkedStepRow: View {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 7.5, weight: .bold))
                         .rotationEffect(.degrees(isSubtreeCollapsed ? -90 : 0))
-                        .animation(.spring(response: 0.26, dampingFraction: 0.88), value: isSubtreeCollapsed)
+                        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: isSubtreeCollapsed)
                     if isSubtreeCollapsed {
                         Text("\(subtreeChildCount)")
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                     }
                 }
-                .foregroundColor(.white.opacity(isSubtreeCollapsed ? 0.68 : 0.35))
-                .padding(.horizontal, isSubtreeCollapsed ? 5 : 4)
-                .padding(.vertical, 1.5)
+                .foregroundColor(.white.opacity(isSubtreeCollapsed ? 0.68 : 0.38))
+                .padding(.horizontal, isSubtreeCollapsed ? 6 : 5)
+                .padding(.vertical, 2.5)
                 .background(Color.white.opacity(isSubtreeCollapsed ? 0.1 : 0))
                 .clipShape(Capsule())
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(isSubtreeCollapsed ? "展开下属 \(subtreeChildCount) 条小任务" : "收起下属小任务")
+            .help(isSubtreeCollapsed ? "展开下属 \(subtreeChildCount) 条子任务" : "收起下属子任务")
         }
     }
 
@@ -2797,7 +2811,7 @@ struct LinkedStepRow: View {
                     Rectangle()
                         .fill(Color.white.opacity(col + 1 == step.indentLevel ? 0.16 : 0.08))
                         .frame(width: 1.2)
-                        .padding(.leading, 21 + CGFloat(col) * 18)
+                        .padding(.leading, 21 + CGFloat(col) * 20)
                 }
             }
         }
@@ -2805,38 +2819,19 @@ struct LinkedStepRow: View {
 
     @ViewBuilder
     private var stepNestSplitOverlay: some View {
-        if let rel = nestHighlightRelation {
-            let isParallel = (rel == .parallel)
+        if isNestTarget {
             HStack(spacing: 4) {
-                HStack(spacing: 3) {
-                    Text("∥")
-                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    Text("缩进为并行小任务")
-                        .font(.system(size: 10, weight: .bold))
-                }
-                .foregroundColor(isParallel ? .black : TerminalColors.blue)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(isParallel ? TerminalColors.blue.opacity(0.94) : Color.black.opacity(0.72))
-                )
-
-                HStack(spacing: 3) {
-                    Text("↳")
-                        .font(.system(size: 10, weight: .heavy, design: .monospaced))
-                    Text("缩进为串行小任务")
-                        .font(.system(size: 10, weight: .bold))
-                }
-                .foregroundColor(!isParallel ? .black : TerminalColors.amber)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(!isParallel ? TerminalColors.amber.opacity(0.94) : Color.black.opacity(0.72))
-                )
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 9.5, weight: .bold))
+                Text("松手缩进为下级子任务")
+                    .font(.system(size: 10, weight: .bold))
             }
-            .padding(2.5)
-            .background(Color.black.opacity(0.55))
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .foregroundColor(.black)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(TerminalColors.amber.opacity(0.92))
+            )
             .padding(.leading, max(6, leadingIndent - 6))
             .allowsHitTesting(false)
         }
@@ -2844,29 +2839,22 @@ struct LinkedStepRow: View {
 
     @ViewBuilder
     private var stepContextMenuItems: some View {
-        Button(isTaskNotesOpen ? "收起任务备注" : "展开/填写任务备注") {
+        Button(isTaskNotesOpen ? "收起本行备注" : "展开/填写本行备注") {
             onToggleTaskNotes()
         }
         Divider()
         if step.indentLevel < PersonalSubtask.maxIndentLevel {
-            Button("添加并行小任务（自动缩进 ∥）") { onAddIndentedChild(.parallel) }
-            Button("添加串行小任务（自动缩进 ↳）") { onAddIndentedChild(.serial) }
-            Divider()
+            Button("添加下级子任务（默认缩进）") { onAddIndentedChild() }
+            Button("向右缩进一级 (Tab)") { onAdjustIndent(1) }
         }
         if isIndentedSubtask {
-            Button(step.relation == .serial ? "切换为「∥ 并行小任务」" : "切换为「↳ 串行小任务」") {
-                onToggleRelation()
+            Button(step.indentLevel == 1 ? "取消缩进（回到主层级）" : "向左减少一级缩进 (Shift+Tab)") {
+                onAdjustIndent(-1)
             }
-            Button(step.indentLevel == 1 ? "取消缩进（设为题目主任务）" : "减少一级缩进 (Shift+Tab)") {
-                onAdjustIndent(-1, nil)
-            }
-        } else {
-            Button("向右缩进为并行小任务 (∥)") { onAdjustIndent(1, .parallel) }
-            Button("向右缩进为串行小任务 (↳)") { onAdjustIndent(1, .serial) }
         }
-        Button("独立为新标题卡片") { onDetachToMain() }
+        Button("独立为顶层标题卡片") { onDetachToMain() }
         if subtreeChildCount > 0 {
-            Button(isSubtreeCollapsed ? "展开下属小任务" : "收起下属小任务") { onToggleSubtreeCollapse() }
+            Button(isSubtreeCollapsed ? "展开下属子任务" : "收起下属子任务") { onToggleSubtreeCollapse() }
         }
         Menu("指定工具") {
             Button("Claude") { onUpdateHarness(.claudeCode) }
@@ -2895,8 +2883,8 @@ struct LinkedStepRow: View {
     }
 
     private var stepStrokeColor: Color {
-        if let rel = nestHighlightRelation {
-            return rel == .serial ? TerminalColors.amber : TerminalColors.blue
+        if isNestTarget {
+            return TerminalColors.amber
         }
         return isDragging ? Color.white.opacity(0.35) : Color.clear
     }
@@ -2933,7 +2921,7 @@ struct LinkedStepRow: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(stepStrokeColor, lineWidth: nestHighlightRelation != nil ? 1.1 : 0.8)
+                .strokeBorder(stepStrokeColor, lineWidth: isNestTarget ? 1.1 : 0.8)
         )
         .overlay { stepNestSplitOverlay }
         .opacity(isStepDeleteDismissing ? 0 : 1)
@@ -2941,7 +2929,7 @@ struct LinkedStepRow: View {
         .scaleEffect(stepRowScale)
         .animation(.spring(response: 0.22, dampingFraction: 0.72), value: stepRowScale)
         .simultaneousGesture(
-            DragGesture(minimumDistance: 6, coordinateSpace: .named("todoListSpace"))
+            DragGesture(minimumDistance: 10, coordinateSpace: .named("todoListSpace"))
                 .onChanged { value in
                     guard !isEditing, !isStepCompleting, !isStepDeletingSlash else { return }
                     onStepDragChanged(value.location, value.startLocation)
@@ -2972,19 +2960,16 @@ struct LinkedStepRow: View {
     private func installEditKeyMonitor() {
         removeEditKeyMonitor()
         editKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if let tv = NSApp.keyWindow?.firstResponder as? NSTextView, tv.hasMarkedText() {
+            guard let tv = NSApp.keyWindow?.firstResponder as? NSTextView else {
+                return event
+            }
+            if tv.hasMarkedText() {
                 return event
             }
             if event.keyCode == 48 {
                 let isShift = event.modifierFlags.contains(.shift)
                 DispatchQueue.main.async {
-                    if isShift {
-                        onAdjustIndent(-1, nil)
-                    } else if isIndentedSubtask {
-                        onToggleRelation()
-                    } else {
-                        onAdjustIndent(1, .serial)
-                    }
+                    onAdjustIndent(isShift ? -1 : 1)
                 }
                 return nil
             }

@@ -136,12 +136,13 @@ final class TaskReminderManager: ObservableObject {
     @Published private(set) var activeAlerts: [FiredReminderAlert] = []
     @Published private(set) var clockTick: Date = Date()
 
-    /// Exact one-shot deadline wakeup (ZERO polling wakeups when no reminders exist!)
+    /// Exact one-shot wall-clock deadline wakeup (ZERO polling wakeups when no reminders exist!)
     private var nextDeadlineWork: DispatchWorkItem?
     /// Lightweight 30s countdown tick ONLY while a Todo panel is visible AND active reminders exist
     private var uiTickTimer: Timer?
     private var isWindowVisible = false
-    private var wakeObserver: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var systemClockObserver: NSObjectProtocol?
     private var storeCancellable: AnyCancellable?
     private var didRequestNotificationAuth = false
     private var toastPanelController: ReminderToastPanelController?
@@ -159,8 +160,21 @@ final class TaskReminderManager: ObservableObject {
                 self?.syncUITickTimer()
             }
 
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let wakeNames: [Notification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification
+        ]
+        workspaceObservers = wakeNames.map { name in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.checkDueReminders()
+                }
+            }
+        }
+
+        systemClockObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemClockDidChange,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -179,9 +193,14 @@ final class TaskReminderManager: ObservableObject {
         uiTickTimer = nil
         storeCancellable?.cancel()
         storeCancellable = nil
-        if let obs = wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
-            wakeObserver = nil
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            wsCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll()
+        if let obs = systemClockObserver {
+            NotificationCenter.default.removeObserver(obs)
+            systemClockObserver = nil
         }
         toastPanelController?.hide()
     }
@@ -249,7 +268,7 @@ final class TaskReminderManager: ObservableObject {
             self?.checkDueReminders()
         }
         nextDeadlineWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
+        DispatchQueue.main.asyncAfter(wallDeadline: .now() + wait, execute: work)
     }
 
     func ensureNotificationAuthorization() {

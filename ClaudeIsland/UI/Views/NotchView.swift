@@ -23,6 +23,7 @@ struct NotchView: View {
     @ObservedObject private var floatingWindow = FloatingTodoWindowController.shared
     @State private var isVisible: Bool = false
     @State private var isHovering: Bool = false
+    @State private var hideWork: DispatchWorkItem?
 
     // MARK: - Sizing
 
@@ -352,16 +353,20 @@ struct NotchView: View {
     }
 
     private func handleStatusChange(from oldStatus: NotchStatus, to newStatus: NotchStatus) {
+        hideWork?.cancel()
+        hideWork = nil
         switch newStatus {
         case .opened, .popping:
             isVisible = true
         case .closed:
             guard viewModel.hasPhysicalNotch else { return }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+            let work = DispatchWorkItem {
                 if viewModel.status == .closed {
                     isVisible = false
                 }
             }
+            hideWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
         }
     }
 }

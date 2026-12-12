@@ -214,7 +214,8 @@ final class PowerSleepManager: ObservableObject {
             await SessionStore.shared.stopPeriodicStatusCheck()
         }
 
-        // 3. Stop UI countdown timer (exact deadline reminder timer stays armed with 0 polling!)
+        // 3. Flush pending debounced note saves & stop UI countdown timer
+        TodoStore.shared.flushPendingSave()
         TaskReminderManager.shared.setVisibleWindowActive(false)
     }
 
@@ -247,7 +248,8 @@ final class PowerSleepManager: ObservableObject {
             await SessionStore.shared.stopPeriodicStatusCheck()
         }
 
-        // Stop mouse-move hook if user enabled Low-Power mode (otherwise hover-to-open still works!)
+        // Flush pending debounced note saves & stop mouse-move hook if user enabled Low-Power mode
+        TodoStore.shared.flushPendingSave()
         syncMouseMoveMonitor()
         TaskReminderManager.shared.setVisibleWindowActive(false)
     }
