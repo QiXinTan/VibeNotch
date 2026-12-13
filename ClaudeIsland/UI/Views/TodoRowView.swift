@@ -1820,15 +1820,14 @@ struct TodoRow: View {
                             .font(.system(size: 7.5, weight: .bold))
                             .rotationEffect(.degrees(isTreeCollapsed ? -90 : 0))
                             .animation(.spring(response: 0.22, dampingFraction: 0.88), value: isTreeCollapsed)
-                        if isTreeCollapsed || !isHovered {
-                            Text(progressBadgeText)
-                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                        }
+                        Text(progressBadgeText)
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
                     }
-                    .foregroundColor(.white.opacity(isTreeCollapsed ? 0.72 : 0.45))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(isTreeCollapsed ? 0.11 : 0.05))
+                    .foregroundColor(.white.opacity(isTreeCollapsed ? 0.78 : (isHovered ? 0.65 : 0.45)))
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 3.5)
+                    .frame(minWidth: 28, minHeight: 22)
+                    .background(Color.white.opacity(isTreeCollapsed ? 0.11 : (isHovered ? 0.08 : 0.05)))
                     .clipShape(Capsule())
                     .contentShape(Rectangle())
                 }
@@ -2791,10 +2790,11 @@ struct LinkedStepRow: View {
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                     }
                 }
-                .foregroundColor(.white.opacity(isSubtreeCollapsed ? 0.68 : 0.38))
-                .padding(.horizontal, isSubtreeCollapsed ? 6 : 5)
-                .padding(.vertical, 2.5)
-                .background(Color.white.opacity(isSubtreeCollapsed ? 0.1 : 0))
+                .foregroundColor(.white.opacity(isSubtreeCollapsed ? 0.74 : (isHovered ? 0.62 : 0.42)))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .frame(minWidth: 24, minHeight: 22)
+                .background(Color.white.opacity(isSubtreeCollapsed ? 0.11 : (isHovered ? 0.08 : 0.03)))
                 .clipShape(Capsule())
                 .contentShape(Rectangle())
             }

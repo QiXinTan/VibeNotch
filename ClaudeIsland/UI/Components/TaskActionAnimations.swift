@@ -262,8 +262,10 @@ struct SmoothAccordion<Content: View>: View {
     var collapseAnimation: Animation = .spring(response: 0.20, dampingFraction: 0.94)
     @ViewBuilder let content: () -> Content
 
+    @Environment(\.isRowSensorInteractive) private var parentSensorInteractive
     @State private var isMounted: Bool
     @State private var animatedProgress: CGFloat
+    @State private var expandWork: DispatchWorkItem?
     @State private var unmountWork: DispatchWorkItem?
 
     init(
@@ -283,16 +285,19 @@ struct SmoothAccordion<Content: View>: View {
     }
 
     var body: some View {
+        let effectiveInteractive = parentSensorInteractive && isExpanded
         SmoothAccordionLayout(progress: animatedProgress) {
             if isMounted {
                 content()
                     .opacity(Double(animatedProgress))
-                    .allowsHitTesting(isExpanded)
-                    .environment(\.isRowSensorInteractive, isExpanded)
+                    .allowsHitTesting(effectiveInteractive)
+                    .environment(\.isRowSensorInteractive, effectiveInteractive)
             }
         }
         .clipped()
         .onChange(of: isExpanded) { _, expanded in
+            expandWork?.cancel()
+            expandWork = nil
             unmountWork?.cancel()
             unmountWork = nil
 
@@ -304,12 +309,13 @@ struct SmoothAccordion<Content: View>: View {
                         isMounted = true
                         animatedProgress = 0.0
                     }
-                    DispatchQueue.main.async {
-                        guard isExpanded else { return }
+                    let work = DispatchWorkItem {
                         withAnimation(expandAnimation) {
                             animatedProgress = 1.0
                         }
                     }
+                    expandWork = work
+                    DispatchQueue.main.async(execute: work)
                 } else {
                     // Mid-collapse reversal: smoothly retarget spring right from current progress!
                     withAnimation(expandAnimation) {
@@ -323,12 +329,10 @@ struct SmoothAccordion<Content: View>: View {
                 }
 
                 let work = DispatchWorkItem {
-                    if !isExpanded {
-                        var t = Transaction()
-                        t.disablesAnimations = true
-                        withTransaction(t) {
-                            isMounted = false
-                        }
+                    var t = Transaction()
+                    t.disablesAnimations = true
+                    withTransaction(t) {
+                        isMounted = false
                     }
                 }
                 unmountWork = work
@@ -336,6 +340,8 @@ struct SmoothAccordion<Content: View>: View {
             }
         }
         .onDisappear {
+            expandWork?.cancel()
+            expandWork = nil
             unmountWork?.cancel()
             unmountWork = nil
         }
@@ -1163,8 +1169,11 @@ struct RowTitleInteractionOverlay: NSViewRepresentable {
     private func apply(to view: RowSensorNSView) {
         view.isInteractive = isSensorInteractive
         view.isHoldEnabled = isHoldEnabled
-        if !isHoldEnabled || !isSensorInteractive {
+        if !isSensorInteractive {
             view.cancelHold(notifySingleTap: false)
+        } else if !isHoldEnabled {
+            // Preserve an in-flight single-tap press (e.g. folding a completed task) while stopping hold progress
+            view.cancelHoldProgressOnly()
         }
         view.holdDuration = holdDuration
         view.isPromotingNext = isPromotingNext
@@ -1277,6 +1286,7 @@ private final class RowInteractionHub {
                 let cancelledForDrag = view.handleMouseDragged(windowPoint: event.locationInWindow)
                 if cancelledForDrag {
                     activeView = nil
+                    lastClickView = nil
                 }
             }
             return event
@@ -1340,6 +1350,7 @@ final class RowSensorNSView: NSView {
     var onSingleTap: (() -> Void)?
 
     private var timer: Timer?
+    private var holdEngageWork: DispatchWorkItem?
     private var startTime: Date?
     private var startPointInWindow: NSPoint = .zero
     private var startScreenPoint: NSPoint = .zero
@@ -1350,10 +1361,11 @@ final class RowSensorNSView: NSView {
     private var lastProgressEmitTime: CFTimeInterval = 0
 
     /// Generous stillness window (480ms) before progress bar or vibration starts:
-    /// - `preEngageMaxDrift = 9.5pt` matches row-body `DragGesture(minimumDistance: 10)` so natural trackpad
-    ///   finger-pad squish on single clicks NEVER misfires or drops clicks!
+    /// - During `0 ..< startGrace`, ZERO 120Hz timer runs and ZERO `NSEvent.pressedMouseButtons` polling occurs,
+    ///   eliminating the hardware-release-before-leftMouseUp race (~50% click drop) and making Tap-to-Click 100% reliable!
+    /// - `preEngageMaxDrift = 10.0pt` matches row-body `DragGesture(minimumDistance: 10)` cleanly.
     private let startGrace: TimeInterval = 0.48
-    private let preEngageMaxDrift: CGFloat = 9.5
+    private let preEngageMaxDrift: CGFloat = 10.0
     private let postEngageMaxDrift: CGFloat = 16.0
 
     /// Completely transparent to AppKit hit testing so `.onHover`, `DragGesture`, and `.contextMenu` work 100% natively!
@@ -1394,6 +1406,41 @@ final class RowSensorNSView: NSView {
 
         guard isHoldEnabled else { return }
 
+        // Defer 120Hz hold timer until startGrace elapses so normal clicks & Tap-to-Click
+        // NEVER race with NSEvent.pressedMouseButtons and consume 0 timer CPU!
+        let work = DispatchWorkItem { [weak self] in
+            self?.engageHoldAfterGrace()
+        }
+        holdEngageWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + startGrace, execute: work)
+    }
+
+    @MainActor
+    private func engageHoldAfterGrace() {
+        holdEngageWork = nil
+        guard isPressing, !didTrigger, isHoldEnabled, isInteractive else { return }
+
+        // If the mouse button was released outside our window while holding, cancel cleanly
+        if (NSEvent.pressedMouseButtons & 1) == 0 {
+            cancelHold(notifySingleTap: false)
+            return
+        }
+
+        let curScreen = NSEvent.mouseLocation
+        let screenDist = hypot(curScreen.x - startScreenPoint.x, curScreen.y - startScreenPoint.y)
+        if screenDist >= preEngageMaxDrift {
+            cancelHold(notifySingleTap: false)
+            return
+        }
+
+        let now = CACurrentMediaTime()
+        hasEngagedHold = true
+        // Initial gentle confirmation pulse when long-press hold officially engages
+        TaskHaptics.holdCompleteTick(progress: 0.0)
+        nextTickMediaTime = now + TrackpadMusicEngine.holdTickInterval(for: 0.0)
+        lastProgressEmitTime = now
+        onProgress?(0.01)
+
         // 120Hz cadence keeps rapid climax Taptic pulses (down to 24ms) razor-even while visual progress emits at 60Hz
         let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -1430,53 +1477,42 @@ final class RowSensorNSView: NSView {
         }
         let elapsed = startTime.map { Date().timeIntervalSince($0) } ?? 1.0
         let dist = hypot(windowPoint.x - startPointInWindow.x, windowPoint.y - startPointInWindow.y)
-        let maxClickDuration: TimeInterval = isHoldEnabled ? startGrace : 0.45
+        // Any release before hold engages (within drift tolerance) is a clean single click!
+        let maxClickDuration: TimeInterval = isHoldEnabled ? (startGrace + 0.15) : 0.55
         let wasQuickClick = !hasEngagedHold && elapsed < maxClickDuration && dist < preEngageMaxDrift
         cancelHold(notifySingleTap: wasQuickClick)
     }
 
     @MainActor
     private func handleTimerTick() {
-        guard isPressing, !didTrigger, let start = startTime else { return }
+        guard isPressing, hasEngagedHold, !didTrigger, let start = startTime else { return }
 
-        // Hardware safety net: if primary mouse button was released outside our window, cancel cleanly
+        // Hardware safety net (safe here because hold has already engaged past startGrace!)
         if (NSEvent.pressedMouseButtons & 1) == 0 {
             cancelHold(notifySingleTap: false)
             return
         }
 
-        // Continuous pointer-stillness check (catches drag intention immediately before any tick!)
+        // Continuous pointer-stillness check while holding
         let curScreen = NSEvent.mouseLocation
         let screenDist = hypot(curScreen.x - startScreenPoint.x, curScreen.y - startScreenPoint.y)
-        let driftLimit = hasEngagedHold ? postEngageMaxDrift : preEngageMaxDrift
-        if screenDist >= driftLimit {
+        if screenDist >= postEngageMaxDrift {
             cancelHold(notifySingleTap: false)
             return
         }
 
         let elapsed = Date().timeIntervalSince(start)
-        if elapsed < startGrace { return }
-
         let now = CACurrentMediaTime()
-        let effective = elapsed - startGrace
+        let effective = max(0, elapsed - startGrace)
         let p = min(1.0, CGFloat(effective / max(0.08, holdDuration)))
 
-        if !hasEngagedHold {
-            hasEngagedHold = true
-            // Initial gentle confirmation pulse when 5s hold officially engages
-            TaskHaptics.holdCompleteTick(progress: 0.0)
-            nextTickMediaTime = now + TrackpadMusicEngine.holdTickInterval(for: 0.0)
+        if p < 1.0 && now >= nextTickMediaTime {
+            TaskHaptics.holdCompleteTick(progress: Double(p))
+            nextTickMediaTime = now + TrackpadMusicEngine.holdTickInterval(for: Double(p))
+        }
+        if p >= 1.0 || (now - lastProgressEmitTime) >= (1.0 / 60.0) {
             lastProgressEmitTime = now
             onProgress?(p)
-        } else {
-            if p < 1.0 && now >= nextTickMediaTime {
-                TaskHaptics.holdCompleteTick(progress: Double(p))
-                nextTickMediaTime = now + TrackpadMusicEngine.holdTickInterval(for: Double(p))
-            }
-            if p >= 1.0 || (now - lastProgressEmitTime) >= (1.0 / 60.0) {
-                lastProgressEmitTime = now
-                onProgress?(p)
-            }
         }
 
         if p >= 1.0 {
@@ -1486,6 +1522,18 @@ final class RowSensorNSView: NSView {
             nextTickMediaTime = 0
             stopTimer()
             onHoldComplete?()
+        }
+    }
+
+    /// Cancels any hold timer/visual progress without interrupting an in-flight single-click press.
+    func cancelHoldProgressOnly() {
+        stopTimer()
+        let hadVisualProgress = hasEngagedHold
+        hasEngagedHold = false
+        nextTickMediaTime = 0
+        lastProgressEmitTime = 0
+        if hadVisualProgress {
+            onProgress?(0)
         }
     }
 
@@ -1507,11 +1555,14 @@ final class RowSensorNSView: NSView {
     }
 
     private func stopTimer() {
+        holdEngageWork?.cancel()
+        holdEngageWork = nil
         timer?.invalidate()
         timer = nil
     }
 
     deinit {
+        holdEngageWork?.cancel()
         timer?.invalidate()
     }
 }
