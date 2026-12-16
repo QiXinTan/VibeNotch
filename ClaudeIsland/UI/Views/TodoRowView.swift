@@ -15,6 +15,36 @@
 import AppKit
 import SwiftUI
 
+enum CardDropEdge: Equatable {
+    case top
+    case bottom
+}
+
+/// Crisp Codex-style electric-blue insertion indicator line (zero layout height; overlay-only).
+struct BlueInsertionLine: View {
+    static let accentBlue = Color(red: 0.24, green: 0.58, blue: 1.0)
+
+    var leadingInset: CGFloat = 6
+    var trailingInset: CGFloat = 6
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Circle()
+                .fill(Self.accentBlue)
+                .frame(width: 6, height: 6)
+                .shadow(color: Self.accentBlue.opacity(0.75), radius: 3)
+
+            Rectangle()
+                .fill(Self.accentBlue)
+                .frame(height: 2)
+                .shadow(color: Self.accentBlue.opacity(0.60), radius: 2.5)
+        }
+        .padding(.leading, max(0, leadingInset - 3))
+        .padding(.trailing, trailingInset)
+        .allowsHitTesting(false)
+    }
+}
+
 enum CardDropHighlight: Equatable {
     case appendMainTaskFromCard
     case appendMainTaskFromExternalStep
@@ -350,8 +380,109 @@ struct ExpandableNoteBox: View {
     }
 }
 
+/// Pure static drop-slot target for Codex-style stationary drag-and-drop (no sibling movement!).
+enum StaticDropTarget: Equatable {
+    case none
+    case insertBefore(index: Int)
+    case insertAfter(index: Int)
+    case nestInto(index: Int)
+}
+
 /// Pure, oscillation-proof drag reorder geometry engine.
 enum DragReorderMath {
+    /// Resolves a static insertion line or nest target against stationary `frozenFrames`
+    /// without displacing any sibling views.
+    static func resolveStaticDropSlot(
+        cursorY: CGFloat,
+        originRange: ClosedRange<Int>,
+        frozenFrames: [CGRect],
+        allowNest: Bool,
+        groupKeys: [String]? = nil
+    ) -> StaticDropTarget {
+        guard !frozenFrames.isEmpty else { return .none }
+
+        func isSameGroup(_ a: Int, _ b: Int) -> Bool {
+            guard let keys = groupKeys, a >= 0, a < keys.count, b >= 0, b < keys.count else {
+                return true
+            }
+            return keys[a] == keys[b]
+        }
+
+        func isNoOp(_ candidate: StaticDropTarget) -> Bool {
+            switch candidate {
+            case .none:
+                return true
+            case .nestInto(let idx):
+                return originRange.contains(idx)
+            case .insertBefore(let idx):
+                if originRange.contains(idx) { return true }
+                if idx == originRange.upperBound + 1 && isSameGroup(originRange.lowerBound, idx) {
+                    return true
+                }
+                return false
+            case .insertAfter(let idx):
+                if originRange.contains(idx) { return true }
+                if idx == originRange.lowerBound - 1 && isSameGroup(originRange.lowerBound, idx) {
+                    return true
+                }
+                return false
+            }
+        }
+
+        if cursorY < frozenFrames[0].minY {
+            let candidate = StaticDropTarget.insertBefore(index: 0)
+            return isNoOp(candidate) ? .none : candidate
+        }
+
+        let lastIdx = frozenFrames.count - 1
+        if cursorY > frozenFrames[lastIdx].maxY {
+            let candidate = StaticDropTarget.insertAfter(index: lastIdx)
+            return isNoOp(candidate) ? .none : candidate
+        }
+
+        for i in frozenFrames.indices {
+            let frame = frozenFrames[i]
+            guard frame.height > 1 else { continue }
+            if cursorY >= frame.minY && cursorY <= frame.maxY {
+                if originRange.contains(i) {
+                    return .none
+                }
+                let candidate: StaticDropTarget
+                if allowNest {
+                    let edge = min(16.0, max(7.0, frame.height * 0.30))
+                    if cursorY < frame.minY + edge {
+                        candidate = .insertBefore(index: i)
+                    } else if cursorY > frame.maxY - edge {
+                        candidate = .insertAfter(index: i)
+                    } else {
+                        candidate = .nestInto(index: i)
+                    }
+                } else {
+                    candidate = cursorY < frame.midY ? .insertBefore(index: i) : .insertAfter(index: i)
+                }
+                return isNoOp(candidate) ? .none : candidate
+            }
+
+            if i + 1 < frozenFrames.count {
+                let nextFrame = frozenFrames[i + 1]
+                if cursorY > frame.maxY && cursorY < nextFrame.minY {
+                    let midGap = (frame.maxY + nextFrame.minY) * 0.5
+                    let primary: StaticDropTarget = cursorY <= midGap
+                        ? .insertAfter(index: i)
+                        : .insertBefore(index: i + 1)
+                    if !isNoOp(primary) {
+                        return primary
+                    }
+                    // When crossing a gap inside the same group next to origin, stay no-op;
+                    // across distinct groups only trigger once cursor crosses into the other group's half.
+                    return .none
+                }
+            }
+        }
+
+        return .none
+    }
+
     static func computeTargetIndex(
         originIdx: Int,
         currentTargetIdx: Int,
@@ -461,6 +592,7 @@ struct TodoRow: View {
     let isCopied: Bool
     var showProjectBadge: Bool = false
     var isDraggingCard: Bool = false
+    var cardDropEdge: CardDropEdge? = nil
     var dropHighlight: CardDropHighlight? = nil
     var externalStepFloatingBanner: String? = nil
     var onCardDragChanged: ((CGPoint, CGPoint) -> Void)? = nil
@@ -495,19 +627,19 @@ struct TodoRow: View {
     @FocusState private var isNewStepFocused: Bool
     @State private var composerKeyMonitor: Any? = nil
 
-    // Internal task drag state
+    // Internal task drag state (Codex-style stationary ghost + blue insertion line)
     @State private var draggingStepId: String? = nil
     @State private var draggedSubtreeIds: Set<String> = []
     @State private var stepFrameCache = FrameCache()
     @State private var frozenVisibleStepIds: [String] = []
     @State private var frozenVisibleStepFrames: [CGRect] = []
-    @State private var stepOriginIdx: Int = 0
-    @State private var stepTargetIdx: Int = 0
-    @State private var stepDragOffsetY: CGFloat = 0
+    @State private var stepOriginRange: ClosedRange<Int> = 0...0
+    @State private var stepDropTarget: StaticDropTarget = .none
+    @State private var stepDropAnchorId: String? = nil
+    @State private var stepDropEdge: CardDropEdge? = nil
+    @State private var stepDropIndentLevel: Int = 0
     @State private var stepNestTargetId: String? = nil
     @State private var stepIndentDeltaPreview: Int = 0
-    @State private var settlingStepId: String? = nil
-    @State private var settlingStepOffsetY: CGFloat = 0
     @State private var isDraggingStepExternally: Bool = false
     @State private var didJustDragCard: Bool = false
     @State private var didJustDragStep: Bool = false
@@ -647,7 +779,7 @@ struct TodoRow: View {
 
     private var rowFillColor: Color {
         if dropHighlight != nil { return TerminalColors.amber.opacity(0.10) }
-        if isDraggingCard { return Color.white.opacity(0.12) }
+        if isDraggingCard { return BlueInsertionLine.accentBlue.opacity(0.05) }
         if isExpanded || isTopicNotesOpen { return Color.white.opacity(0.062) }
         if !item.subtasks.isEmpty { return Color.white.opacity(0.038) }
         return isHovered ? Color.white.opacity(0.05) : Color.white.opacity(0.016)
@@ -655,64 +787,60 @@ struct TodoRow: View {
 
     private var rowBorderColor: Color {
         if dropHighlight != nil { return TerminalColors.amber.opacity(0.82) }
-        if isDraggingCard { return Color.white.opacity(0.30) }
+        if isDraggingCard { return BlueInsertionLine.accentBlue.opacity(0.45) }
         if isExpanded || isTopicNotesOpen { return Color.white.opacity(0.15) }
         if !item.subtasks.isEmpty { return Color.white.opacity(0.09) }
         return isHovered ? Color.white.opacity(0.09) : Color.white.opacity(0.04)
     }
 
-    private func visualOffsetForStep(_ id: String) -> CGFloat {
-        if draggingStepId == id {
-            return stepDragOffsetY
+    // MARK: - Internal Task Drag Engine (Codex-Style Stationary Ghost + Blue Insertion Line)
+
+    private func visibleSubtreeEndIndex(forVisibleIdx visIdx: Int, in visibleIds: [String], allSteps: [PersonalSubtask]) -> Int {
+        guard visIdx >= 0 && visIdx < visibleIds.count,
+              let fullIdx = allSteps.firstIndex(where: { $0.id == visibleIds[visIdx] }) else { return visIdx }
+        let fullEnd = subtreeEndIndex(at: fullIdx, in: allSteps)
+        let subtreeSet = Set(allSteps[fullIdx...fullEnd].map(\.id))
+        var end = visIdx
+        while end + 1 < visibleIds.count && subtreeSet.contains(visibleIds[end + 1]) {
+            end += 1
         }
-        if settlingStepId == id {
-            return settlingStepOffsetY
-        }
-        guard draggingStepId != nil,
-              !isDraggingStepExternally,
-              let itemIdx = frozenVisibleStepIds.firstIndex(of: id),
-              stepOriginIdx < frozenVisibleStepFrames.count else { return 0 }
-        return DragReorderMath.siblingDisplacement(
-            itemIdx: itemIdx,
-            originIdx: stepOriginIdx,
-            targetIdx: stepTargetIdx,
-            draggedHeight: frozenVisibleStepFrames[stepOriginIdx].height,
-            spacing: 2
-        )
+        return end
     }
 
-    // MARK: - Internal Task Drag Engine
+    private func clearStepDropIndicators() {
+        stepDropTarget = .none
+        stepDropAnchorId = nil
+        stepDropEdge = nil
+        stepNestTargetId = nil
+        stepIndentDeltaPreview = 0
+    }
 
     private func handleStepDragChanged(originStepId: String, location: CGPoint, startLocation: CGPoint) {
+        let steps = item.subtasks
         if draggingStepId == nil {
-            let steps = item.subtasks
             guard let fullOriginIdx = steps.firstIndex(where: { $0.id == originStepId }) else { return }
             let subtreeEnd = subtreeEndIndex(at: fullOriginIdx, in: steps)
             let subtreeSet = Set(steps[fullOriginIdx...subtreeEnd].map(\.id))
 
             let visibleIds = visibleStepIndices(in: steps).map { steps[$0].id }
             guard let visOriginIdx = visibleIds.firstIndex(of: originStepId) else { return }
+            var visSubtreeEnd = visOriginIdx
+            while visSubtreeEnd + 1 < visibleIds.count && subtreeSet.contains(visibleIds[visSubtreeEnd + 1]) {
+                visSubtreeEnd += 1
+            }
 
             draggedSubtreeIds = subtreeSet
             frozenVisibleStepIds = visibleIds
             frozenVisibleStepFrames = visibleIds.map { stepFrameCache.frames[$0] ?? .zero }
-            stepOriginIdx = visOriginIdx
-            stepTargetIdx = visOriginIdx
-            stepDragOffsetY = 0
-            stepNestTargetId = nil
-            stepIndentDeltaPreview = 0
-            settlingStepId = nil
-            settlingStepOffsetY = 0
+            stepOriginRange = visOriginIdx...visSubtreeEnd
+            clearStepDropIndicators()
             draggingStepId = originStepId
             didJustDragStep = true
             isDraggingStepExternally = false
         }
 
         let dx = location.x - startLocation.x
-        let dy = location.y - startLocation.y
-        stepDragOffsetY = dy
-
-        let originStep = item.subtasks.first(where: { $0.id == originStepId })
+        let originStep = steps.first(where: { $0.id == originStepId })
         let originLevel = originStep?.indentLevel ?? 0
 
         if let cardFrame = stepFrameCache.frames["__card__"],
@@ -720,8 +848,7 @@ struct TodoRow: View {
            (location.y < cardFrame.minY - 14 || location.y > cardFrame.maxY + 14 || (originLevel == 0 && dx < -54)) {
             if !isDraggingStepExternally {
                 isDraggingStepExternally = true
-                stepNestTargetId = nil
-                stepIndentDeltaPreview = 0
+                clearStepDropIndicators()
                 TaskHaptics.toggleFold()
             }
             onStepExternalDragChanged?(originStepId, location)
@@ -731,92 +858,106 @@ struct TodoRow: View {
             onStepExternalDragChanged?(originStepId, nil)
         }
 
-        guard stepOriginIdx < frozenVisibleStepFrames.count else { return }
-        let draggedHeight = frozenVisibleStepFrames[stepOriginIdx].height
-        let shift = draggedHeight + 2
+        let rawTarget = DragReorderMath.resolveStaticDropSlot(
+            cursorY: location.y,
+            originRange: stepOriginRange,
+            frozenFrames: frozenVisibleStepFrames,
+            allowNest: true
+        )
 
-        var nextIdx = max(0, min(stepTargetIdx, frozenVisibleStepIds.count - 1))
+        let horizontalDelta: Int = (dx <= -20) ? -1 : (dx >= 20 ? 1 : 0)
 
-        while nextIdx > 0 {
-            let vfAbove: CGRect
-            if nextIdx <= stepOriginIdx {
-                vfAbove = frozenVisibleStepFrames[nextIdx - 1]
-            } else {
-                vfAbove = frozenVisibleStepFrames[nextIdx].offsetBy(dx: 0, dy: -shift)
-            }
-            let edge = min(7.0, vfAbove.height * 0.24)
-            if location.y < vfAbove.minY + edge {
-                nextIdx -= 1
-                continue
-            }
-            break
-        }
+        var nextTarget: StaticDropTarget = rawTarget
+        var nextAnchorId: String? = nil
+        var nextEdge: CardDropEdge? = nil
+        var nextNestId: String? = nil
+        var nextDropLevel: Int = originLevel
+        var nextIndentDelta: Int = 0
 
-        while nextIdx + 1 < frozenVisibleStepIds.count {
-            let vfBelow: CGRect
-            if nextIdx >= stepOriginIdx {
-                vfBelow = frozenVisibleStepFrames[nextIdx + 1]
-            } else {
-                vfBelow = frozenVisibleStepFrames[nextIdx].offsetBy(dx: 0, dy: shift)
-            }
-            let edge = min(7.0, vfBelow.height * 0.24)
-            if location.y > vfBelow.maxY - edge {
-                nextIdx += 1
-                continue
-            }
-            break
-        }
-
-        if nextIdx != stepTargetIdx {
-            stepTargetIdx = nextIdx
-        }
-
-        var hitParentId: String? = nil
-        for idx in frozenVisibleStepIds.indices where idx != stepOriginIdx {
+        switch rawTarget {
+        case .nestInto(let idx):
             let candidateId = frozenVisibleStepIds[idx]
-            guard !draggedSubtreeIds.contains(candidateId) else { continue }
-            let disp = DragReorderMath.siblingDisplacement(
-                itemIdx: idx,
-                originIdx: stepOriginIdx,
-                targetIdx: stepTargetIdx,
-                draggedHeight: draggedHeight,
-                spacing: 2
-            )
-            let vf = frozenVisibleStepFrames[idx].offsetBy(dx: 0, dy: disp)
-            guard vf.height > 8 else { continue }
-            let edge = min(7.0, vf.height * 0.24)
-            if location.y >= vf.minY + edge && location.y <= vf.maxY - edge {
-                hitParentId = candidateId
-                break
-            }
-        }
-
-        if stepNestTargetId != hitParentId {
-            if hitParentId != nil {
-                TaskHaptics.toggleFold()
-            }
-            withAnimation(.easeInOut(duration: 0.12)) {
-                stepNestTargetId = hitParentId
-            }
-        }
-
-        if hitParentId == nil {
-            let desiredDelta: Int
-            if dx <= -20 && originLevel >= 1 {
-                desiredDelta = -1
-            } else if dx >= 20 && stepTargetIdx > 0 {
-                desiredDelta = 1
+            if !draggedSubtreeIds.contains(candidateId) {
+                nextNestId = candidateId
             } else {
-                desiredDelta = 0
+                nextTarget = .none
             }
-            if desiredDelta != stepIndentDeltaPreview {
-                TaskHaptics.toggleFold()
-                withAnimation(.interactiveSpring(response: 0.18, dampingFraction: 0.85)) {
-                    stepIndentDeltaPreview = desiredDelta
+
+        case .insertBefore(let idx):
+            let targetId = frozenVisibleStepIds[idx]
+            let targetStepLevel = steps.first(where: { $0.id == targetId })?.indentLevel ?? 0
+            // Determine preceding step outside the dragged subtree to bound max allowed indent level
+            var prevVisIdx = idx - 1
+            while prevVisIdx >= 0 && stepOriginRange.contains(prevVisIdx) {
+                prevVisIdx -= 1
+            }
+            let maxAllowed: Int
+            if prevVisIdx < 0 {
+                maxAllowed = (originLevel >= 1 && horizontalDelta >= 0) ? 1 : 0
+            } else {
+                let prevLevel = steps.first(where: { $0.id == frozenVisibleStepIds[prevVisIdx] })?.indentLevel ?? 0
+                maxAllowed = min(prevLevel + 1, PersonalSubtask.maxIndentLevel)
+            }
+            let baseDesired = (horizontalDelta == 0 && targetStepLevel > originLevel)
+                ? targetStepLevel
+                : (originLevel + horizontalDelta)
+            let resolvedLevel = min(max(0, baseDesired), maxAllowed)
+
+            nextAnchorId = targetId
+            nextEdge = .top
+            nextDropLevel = resolvedLevel
+            nextIndentDelta = resolvedLevel - originLevel
+
+        case .insertAfter(let idx):
+            let visEnd = visibleSubtreeEndIndex(forVisibleIdx: idx, in: frozenVisibleStepIds, allSteps: steps)
+            // If target's subtree ends right above our dragged subtree, inserting after it is a no-op unless indent changes
+            if visEnd + 1 == stepOriginRange.lowerBound && horizontalDelta == 0 {
+                nextTarget = .none
+            } else {
+                let anchorId = frozenVisibleStepIds[visEnd]
+                let prevLevel = steps.first(where: { $0.id == anchorId })?.indentLevel ?? 0
+                let maxAllowed = min(prevLevel + 1, PersonalSubtask.maxIndentLevel)
+                let resolvedLevel = min(max(0, originLevel + horizontalDelta), maxAllowed)
+
+                nextAnchorId = anchorId
+                nextEdge = .bottom
+                nextDropLevel = resolvedLevel
+                nextIndentDelta = resolvedLevel - originLevel
+            }
+
+        case .none:
+            // Allow in-place horizontal indent/outdent without vertical reordering
+            if horizontalDelta < 0 && originLevel >= 1 {
+                nextIndentDelta = -1
+                nextDropLevel = max(0, originLevel - 1)
+            } else if horizontalDelta > 0 && stepOriginRange.lowerBound > 0 {
+                let prevId = frozenVisibleStepIds[stepOriginRange.lowerBound - 1]
+                let prevLevel = steps.first(where: { $0.id == prevId })?.indentLevel ?? 0
+                if originLevel < min(prevLevel + 1, PersonalSubtask.maxIndentLevel) {
+                    nextIndentDelta = 1
+                    nextDropLevel = originLevel + 1
                 }
             }
-        } else if stepIndentDeltaPreview != 0 {
-            stepIndentDeltaPreview = 0
+        }
+
+        let didSlotChange = (nextTarget != stepDropTarget)
+            || (nextAnchorId != stepDropAnchorId)
+            || (nextEdge != stepDropEdge)
+            || (nextNestId != stepNestTargetId)
+            || (nextIndentDelta != stepIndentDeltaPreview)
+
+        if didSlotChange {
+            if nextTarget != .none || nextIndentDelta != 0 {
+                TaskHaptics.toggleFold()
+            }
+            withAnimation(.easeInOut(duration: 0.10)) {
+                stepDropTarget = nextTarget
+                stepDropAnchorId = nextAnchorId
+                stepDropEdge = nextEdge
+                stepDropIndentLevel = nextDropLevel
+                stepNestTargetId = nextNestId
+                stepIndentDeltaPreview = nextIndentDelta
+            }
         }
     }
 
@@ -824,25 +965,16 @@ struct TodoRow: View {
         guard let activeId = draggingStepId else { return }
         let wasExternal = isDraggingStepExternally
         let nestParentId = stepNestTargetId
-        let originIdx = stepOriginIdx
-        let targetIdx = stepTargetIdx
-        let dy = stepDragOffsetY
+        let dropTarget = stepDropTarget
         let indentDelta = stepIndentDeltaPreview
-        let frames = frozenVisibleStepFrames
         let visibleIds = frozenVisibleStepIds
 
         isDraggingStepExternally = false
 
         if wasExternal {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                draggingStepId = nil
-                draggedSubtreeIds.removeAll()
-                stepNestTargetId = nil
-                stepIndentDeltaPreview = 0
-                stepDragOffsetY = 0
-            }
+            draggingStepId = nil
+            draggedSubtreeIds.removeAll()
+            clearStepDropIndicators()
             onStepExternalDragEnded?(activeId)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                 didJustDragStep = false
@@ -850,18 +982,13 @@ struct TodoRow: View {
             return
         }
 
+        draggingStepId = nil
+        draggedSubtreeIds.removeAll()
+        clearStepDropIndicators()
+
         if let nestParentId {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                draggingStepId = nil
-                draggedSubtreeIds.removeAll()
-                stepNestTargetId = nil
-                stepIndentDeltaPreview = 0
-                stepDragOffsetY = 0
-            }
             TaskHaptics.toggleFold()
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                 foldStore.setStepCollapsed(nestParentId, collapsed: false)
                 todoStore.nestSubtaskUnderParent(
                     in: item,
@@ -870,52 +997,36 @@ struct TodoRow: View {
                     relation: .serial
                 )
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                didJustDragStep = false
+        } else {
+            let targetStepId: String?
+            let movingDown: Bool
+            switch dropTarget {
+            case .insertBefore(let idx) where idx >= 0 && idx < visibleIds.count:
+                targetStepId = visibleIds[idx]
+                movingDown = false
+            case .insertAfter(let idx) where idx >= 0 && idx < visibleIds.count:
+                targetStepId = visibleIds[idx]
+                movingDown = true
+            default:
+                targetStepId = nil
+                movingDown = false
             }
-            return
-        }
 
-        let residual = DragReorderMath.residualSettleOffset(
-            originIdx: originIdx,
-            targetIdx: targetIdx,
-            dragOffsetY: dy,
-            frozenFrames: frames
-        )
-
-        var t = Transaction()
-        t.disablesAnimations = true
-        withTransaction(t) {
-            let targetStepId: String? = (targetIdx != originIdx && targetIdx >= 0 && targetIdx < visibleIds.count)
-                ? visibleIds[targetIdx]
-                : nil
-            let movingDown = targetIdx > originIdx
-            todoStore.moveSubtaskSubtree(
-                in: item,
-                subtaskId: activeId,
-                beforeOrAfterTargetId: targetStepId,
-                moveDownPastTarget: movingDown,
-                indentDelta: indentDelta,
-                relationOverride: nil
-            )
-            draggingStepId = nil
-            draggedSubtreeIds.removeAll()
-            stepNestTargetId = nil
-            stepIndentDeltaPreview = 0
-            stepDragOffsetY = 0
-            settlingStepId = activeId
-            settlingStepOffsetY = residual
-        }
-
-        DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
-                settlingStepOffsetY = 0
+            if targetStepId != nil || indentDelta != 0 {
+                withAnimation(.spring(response: 0.22, dampingFraction: 0.90)) {
+                    todoStore.moveSubtaskSubtree(
+                        in: item,
+                        subtaskId: activeId,
+                        beforeOrAfterTargetId: targetStepId,
+                        moveDownPastTarget: movingDown,
+                        indentDelta: indentDelta,
+                        relationOverride: nil
+                    )
+                }
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
-            if settlingStepId == activeId {
-                settlingStepId = nil
-            }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             didJustDragStep = false
         }
     }
@@ -924,8 +1035,8 @@ struct TodoRow: View {
         VStack(alignment: .leading, spacing: 0) {
             anchoredHeaderRow
 
-            // 本行专属独立备注框（仅针对此行任务生效，与下属任务折叠/展开互不干扰！）
-            SmoothAccordion(isExpanded: isTopicNotesOpen && !isDraggingCard) {
+            // 本行专属独立备注框（拖动期间保持原样不折叠，彻底避免任何组件跳动！）
+            SmoothAccordion(isExpanded: isTopicNotesOpen) {
                 ExpandableNoteBox(
                     placeholder: "填写本行备注（仅针对此行 · Shift+回车换行）…",
                     committedNotes: item.notes,
@@ -973,16 +1084,28 @@ struct TodoRow: View {
         .background(
             RoundedRectangle(cornerRadius: 10)
                 .fill(rowFillColor)
-                .shadow(
-                    color: isDraggingCard ? .black.opacity(0.45) : .clear,
-                    radius: isDraggingCard ? 10 : 0,
-                    y: isDraggingCard ? 4 : 0
-                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(rowBorderColor, lineWidth: (isDraggingCard || dropHighlight != nil) ? 1.2 : 0.8)
+                .strokeBorder(
+                    rowBorderColor,
+                    style: isDraggingCard
+                        ? StrokeStyle(lineWidth: 1.0, dash: [4, 3])
+                        : StrokeStyle(lineWidth: dropHighlight != nil ? 1.2 : 0.8)
+                )
         )
+        .overlay(alignment: .top) {
+            if cardDropEdge == .top {
+                BlueInsertionLine(leadingInset: 8, trailingInset: 8)
+                    .offset(y: -2)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if cardDropEdge == .bottom {
+                BlueInsertionLine(leadingInset: 8, trailingInset: 8)
+                    .offset(y: 2)
+            }
+        }
         .overlay(alignment: .center) {
             if let highlight = dropHighlight {
                 HStack(spacing: 5) {
@@ -999,9 +1122,9 @@ struct TodoRow: View {
                 .transition(.opacity)
             }
         }
-        .opacity(isMainDeleteDismissing ? 0 : 1)
+        .opacity(isMainDeleteDismissing ? 0 : (isDraggingCard ? 0.34 : 1))
         .scaleEffect(isMainDeleteDismissing ? 0.97 : 1.0)
-        .zIndex(isDraggingStepExternally ? 105 : 0)
+        .zIndex((cardDropEdge != nil || dropHighlight != nil) ? 90 : 0)
         .onHover { hovering in
             if hovering {
                 guard !ScrollActivityTracker.shared.isScrolling else { return }
@@ -1990,8 +2113,10 @@ struct TodoRow: View {
                 let subCount = childSubtreeCount(at: idx, in: steps)
                 let isSubtreeCollapsed = foldStore.isStepCollapsed(step.id)
                 let isDraggingThisStep = draggingStepId == step.id
+                let isGhostStep = draggingStepId != nil && draggedSubtreeIds.contains(step.id)
                 let isNestTarget = (stepNestTargetId == step.id)
-                let previewOutdentToLevel: Int? = (isDraggingThisStep && stepIndentDeltaPreview != 0)
+                let dropEdgeForStep: CardDropEdge? = (stepDropAnchorId == step.id) ? stepDropEdge : nil
+                let previewOutdentToLevel: Int? = (isDraggingThisStep && stepDropTarget == .none && stepIndentDeltaPreview != 0)
                     ? max(0, min(step.indentLevel + stepIndentDeltaPreview, PersonalSubtask.maxIndentLevel))
                     : nil
 
@@ -2003,7 +2128,10 @@ struct TodoRow: View {
                                 subCount: subCount,
                                 isSubtreeCollapsed: isSubtreeCollapsed,
                                 isDraggingThisStep: isDraggingThisStep,
+                                isGhostStep: isGhostStep,
                                 isNestTarget: isNestTarget,
+                                dropEdge: dropEdgeForStep,
+                                dropLineIndent: leadingIndent(forLevel: stepDropIndentLevel),
                                 previewLevel: previewOutdentToLevel
                             )
                         }
@@ -2013,28 +2141,15 @@ struct TodoRow: View {
                             subCount: subCount,
                             isSubtreeCollapsed: isSubtreeCollapsed,
                             isDraggingThisStep: isDraggingThisStep,
+                            isGhostStep: isGhostStep,
                             isNestTarget: isNestTarget,
+                            dropEdge: dropEdgeForStep,
+                            dropLineIndent: leadingIndent(forLevel: stepDropIndentLevel),
                             previewLevel: previewOutdentToLevel
                         )
                     }
                 }
-                .offset(
-                    x: isDraggingThisStep && !isDraggingStepExternally ? CGFloat(stepIndentDeltaPreview) * 20 : 0,
-                    y: visualOffsetForStep(step.id)
-                )
-                .transaction { tx in
-                    if isDraggingThisStep {
-                        tx.animation = nil
-                    }
-                }
-                .animation(
-                    draggingStepId != nil && !isDraggingThisStep
-                        ? .interactiveSpring(response: 0.22, dampingFraction: 0.86)
-                        : nil,
-                    value: stepTargetIdx
-                )
-                .scaleEffect(isDraggingThisStep ? 1.015 : 1.0)
-                .zIndex((isDraggingThisStep || settlingStepId == step.id) ? 95 : 0)
+                .zIndex((dropEdgeForStep != nil || isNestTarget) ? 80 : 0)
 
                 if isExpanded && anchorAfterId == step.id {
                     inlineStepComposer
@@ -2052,7 +2167,10 @@ struct TodoRow: View {
         subCount: Int,
         isSubtreeCollapsed: Bool,
         isDraggingThisStep: Bool,
+        isGhostStep: Bool,
         isNestTarget: Bool,
+        dropEdge: CardDropEdge?,
+        dropLineIndent: CGFloat,
         previewLevel: Int?
     ) -> some View {
         let indent = leadingIndent(forLevel: step.indentLevel)
@@ -2122,8 +2240,8 @@ struct TodoRow: View {
                 }
             )
 
-            // 本行专属可伸缩备注框（仅针对此行任务生效，放于行 DragGesture 外部，选字/拉伸/输入互不干扰！）
-            SmoothAccordion(isExpanded: isTaskNotesOpen && !isDraggingThisStep) {
+            // 本行专属可伸缩备注框（拖动期间保持原样不折叠，彻底避免任何组件跳动！）
+            SmoothAccordion(isExpanded: isTaskNotesOpen) {
                 ExpandableNoteBox(
                     placeholder: "填写本行备注（仅针对此行 · Shift+回车换行）…",
                     committedNotes: step.notes,
@@ -2140,6 +2258,19 @@ struct TodoRow: View {
                 .padding(.trailing, 4)
                 .padding(.top, 1.5)
                 .padding(.bottom, 3)
+            }
+        }
+        .opacity(isGhostStep ? 0.34 : 1.0)
+        .overlay(alignment: .top) {
+            if dropEdge == .top {
+                BlueInsertionLine(leadingInset: dropLineIndent, trailingInset: 4)
+                    .offset(y: -1.5)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if dropEdge == .bottom {
+                BlueInsertionLine(leadingInset: dropLineIndent, trailingInset: 4)
+                    .offset(y: 1.5)
             }
         }
         .onGeometryChange(for: CGRect.self) { proxy in
@@ -2805,7 +2936,7 @@ struct LinkedStepRow: View {
 
     @ViewBuilder
     private var stepIndentGuidesBackground: some View {
-        if step.indentLevel >= 1 && !isDragging {
+        if step.indentLevel >= 1 {
             ZStack(alignment: .leading) {
                 ForEach(0 ..< min(step.indentLevel, PersonalSubtask.maxIndentLevel), id: \.self) { col in
                     Rectangle()
@@ -2886,7 +3017,7 @@ struct LinkedStepRow: View {
         if isNestTarget {
             return TerminalColors.amber
         }
-        return isDragging ? Color.white.opacity(0.35) : Color.clear
+        return isDragging ? BlueInsertionLine.accentBlue.opacity(0.45) : Color.clear
     }
 
     var body: some View {
@@ -2912,16 +3043,16 @@ struct LinkedStepRow: View {
         )
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(isDragging ? Color.white.opacity(0.13) : (isHovered ? Color.white.opacity(0.05) : Color.clear))
-                .shadow(
-                    color: isDragging ? .black.opacity(0.42) : .clear,
-                    radius: isDragging ? 7 : 0,
-                    y: isDragging ? 3 : 0
-                )
+                .fill(isDragging ? BlueInsertionLine.accentBlue.opacity(0.06) : (isHovered ? Color.white.opacity(0.05) : Color.clear))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(stepStrokeColor, lineWidth: isNestTarget ? 1.1 : 0.8)
+                .strokeBorder(
+                    stepStrokeColor,
+                    style: isDragging
+                        ? StrokeStyle(lineWidth: 0.9, dash: [3.5, 2.5])
+                        : StrokeStyle(lineWidth: isNestTarget ? 1.1 : 0.8)
+                )
         )
         .overlay { stepNestSplitOverlay }
         .opacity(isStepDeleteDismissing ? 0 : 1)

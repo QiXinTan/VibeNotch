@@ -340,6 +340,14 @@ struct TodoStoreTests {
             #expect(store.items.map(\.id) == [b.id, c.id, a.id])
             #expect(store.items.last?.projectName == "Proj2")
 
+            // Static blue-line relative reorder: insert A directly before C -> [B, A, C]
+            store.reorderMainItem(fromId: a.id, relativeToId: c.id, insertAfter: false)
+            #expect(store.items.map(\.id) == [b.id, a.id, c.id])
+            // Insert B directly after A -> [A, B, C] and adopts A's project ("Proj2")
+            store.reorderMainItem(fromId: b.id, relativeToId: a.id, insertAfter: true)
+            #expect(store.items.map(\.id) == [a.id, b.id, c.id])
+            #expect(store.items[1].projectName == "Proj2")
+
             // Move A to Proj3 at top
             store.moveMainItem(fromId: a.id, toProjectName: "Proj3", projectPath: "/tmp/proj3", atTop: true)
             #expect(store.items.first?.id == a.id)

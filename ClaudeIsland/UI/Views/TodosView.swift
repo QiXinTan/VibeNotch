@@ -85,20 +85,17 @@ struct TodosView: View {
     @State private var inlineProjectAddText: String = ""
     @FocusState private var isInlineProjectAddFocused: Bool
 
-    // 120fps pure GPU-transform drag state (zero mid-drag mutations!)
+    // Codex-style stationary ghost + blue insertion-line drag state (ZERO sibling movement!)
     @StateObject private var autoScroller = ScrollViewAutoScroller()
 
     @State private var draggingTodoId: String? = nil
     @State private var cardFrameCache = FrameCache()
     @State private var frozenCardIds: [String] = []
+    @State private var frozenCardGroupKeys: [String] = []
     @State private var frozenCardFrames: [CGRect] = []
     @State private var cardOriginIdx: Int = 0
-    @State private var cardTargetIdx: Int = 0
-    @State private var cardDragStartPoint: CGPoint = .zero
+    @State private var cardDropTarget: StaticDropTarget = .none
     @State private var cardLastLocation: CGPoint = .zero
-    @State private var cardDragOffsetY: CGFloat = 0
-    @State private var settlingCardId: String? = nil
-    @State private var settlingCardOffsetY: CGFloat = 0
     @State private var combineTargetTodoId: String? = nil
     @State private var collapsedDropProjectKey: String? = nil
 
@@ -115,11 +112,7 @@ struct TodosView: View {
     @State private var frozenSectionKeys: [String] = []
     @State private var frozenSectionFrames: [CGRect] = []
     @State private var sectionOriginIdx: Int = 0
-    @State private var sectionTargetIdx: Int = 0
-    @State private var sectionDragStartY: CGFloat = 0
-    @State private var sectionDragOffsetY: CGFloat = 0
-    @State private var settlingSectionKey: String? = nil
-    @State private var settlingSectionOffsetY: CGFloat = 0
+    @State private var sectionDropTarget: StaticDropTarget = .none
     @State private var didJustDragProject: Bool = false
 
     private var recentProjects: [RecentProject] {
@@ -260,61 +253,43 @@ struct TodosView: View {
         return filteredPending
     }
 
-    // MARK: - Zero-Jump Cursor-Accurate Card Drag & Merge Engine
+    // MARK: - Codex-Style Stationary Ghost + Blue Insertion-Line Card Drag & Merge Engine
 
-    private func visualOffsetForCard(_ id: String) -> CGFloat {
-        if draggingTodoId == id {
-            return cardDragOffsetY
+    private func dropEdgeForCard(_ id: String) -> CardDropEdge? {
+        guard draggingTodoId != nil, collapsedDropProjectKey == nil else { return nil }
+        switch cardDropTarget {
+        case .insertBefore(let idx) where idx >= 0 && idx < frozenCardIds.count && frozenCardIds[idx] == id:
+            return .top
+        case .insertAfter(let idx) where idx >= 0 && idx < frozenCardIds.count && frozenCardIds[idx] == id:
+            return .bottom
+        default:
+            return nil
         }
-        if settlingCardId == id {
-            return settlingCardOffsetY
-        }
-        guard draggingTodoId != nil,
-              collapsedDropProjectKey == nil,
-              let itemIdx = frozenCardIds.firstIndex(of: id),
-              cardOriginIdx < frozenCardFrames.count else { return 0 }
-        let spacing: CGFloat = selectedProjectFilter == nil ? 2.5 : 3.5
-        return DragReorderMath.siblingDisplacement(
-            itemIdx: itemIdx,
-            originIdx: cardOriginIdx,
-            targetIdx: cardTargetIdx,
-            draggedHeight: frozenCardFrames[cardOriginIdx].height,
-            spacing: spacing
-        )
     }
 
-    private func visualOffsetForSection(_ key: String) -> CGFloat {
-        if draggingProjectKey == key {
-            return sectionDragOffsetY
+    private func dropEdgeForSection(_ key: String) -> CardDropEdge? {
+        guard draggingProjectKey != nil else { return nil }
+        switch sectionDropTarget {
+        case .insertBefore(let idx) where idx >= 0 && idx < frozenSectionKeys.count && frozenSectionKeys[idx] == key:
+            return .top
+        case .insertAfter(let idx) where idx >= 0 && idx < frozenSectionKeys.count && frozenSectionKeys[idx] == key:
+            return .bottom
+        default:
+            return nil
         }
-        if settlingSectionKey == key {
-            return settlingSectionOffsetY
-        }
-        guard draggingProjectKey != nil,
-              let itemIdx = frozenSectionKeys.firstIndex(of: key),
-              sectionOriginIdx < frozenSectionFrames.count else { return 0 }
-        return DragReorderMath.siblingDisplacement(
-            itemIdx: itemIdx,
-            originIdx: sectionOriginIdx,
-            targetIdx: sectionTargetIdx,
-            draggedHeight: frozenSectionFrames[sectionOriginIdx].height,
-            spacing: 8
-        )
     }
 
     private func handleCardDragChanged(todoId: String, location: CGPoint, startLocation: CGPoint) {
         if draggingTodoId == nil {
-            let orderedIds = visiblePendingOrder.map(\.id)
+            let orderedItems = visiblePendingOrder
+            let orderedIds = orderedItems.map(\.id)
             guard let originIdx = orderedIds.firstIndex(of: todoId) else { return }
             frozenCardIds = orderedIds
+            frozenCardGroupKeys = orderedItems.map { $0.projectName.lowercased() }
             frozenCardFrames = orderedIds.map { cardFrameCache.frames[$0] ?? .zero }
             cardOriginIdx = originIdx
-            cardTargetIdx = originIdx
-            cardDragStartPoint = startLocation
+            cardDropTarget = .none
             cardLastLocation = location
-            cardDragOffsetY = 0
-            settlingCardId = nil
-            settlingCardOffsetY = 0
             combineTargetTodoId = nil
             collapsedDropProjectKey = nil
             draggingTodoId = todoId
@@ -330,94 +305,77 @@ struct TodosView: View {
     }
 
     private func updateCardDragPosition(todoId: String, location: CGPoint) {
-        let dy = location.y - cardDragStartPoint.y
-        cardDragOffsetY = dy
-
         if selectedProjectFilter == nil {
             if let collapsedSec = groupedPendingSections.first(where: { sec in
                 guard foldStore.isProjectCollapsed(sec.id), let f = sectionFrameCache.frames[sec.id] else { return false }
                 return location.y >= f.minY && location.y <= f.maxY
             }) {
-                if collapsedDropProjectKey != collapsedSec.id {
+                if collapsedDropProjectKey != collapsedSec.id || cardDropTarget != .none || combineTargetTodoId != nil {
                     TaskHaptics.toggleFold()
-                    collapsedDropProjectKey = collapsedSec.id
-                    combineTargetTodoId = nil
+                    withAnimation(.easeInOut(duration: 0.10)) {
+                        collapsedDropProjectKey = collapsedSec.id
+                        cardDropTarget = .none
+                        combineTargetTodoId = nil
+                    }
+                }
+                return
+            }
+
+            // Hovering an expanded project's header snaps the blue insertion line to the top of that project
+            if let expandedHeaderSec = groupedPendingSections.first(where: { sec in
+                guard !foldStore.isProjectCollapsed(sec.id), let f = sectionFrameCache.frames[sec.id] else { return false }
+                return location.y >= f.minY && location.y <= f.minY + 34
+            }),
+               let firstCardId = expandedHeaderSec.items.first?.id,
+               let firstIdx = frozenCardIds.firstIndex(of: firstCardId) {
+                let nextTarget: StaticDropTarget = (firstIdx == cardOriginIdx) ? .none : .insertBefore(index: firstIdx)
+                if cardDropTarget != nextTarget || combineTargetTodoId != nil || collapsedDropProjectKey != nil {
+                    if nextTarget != .none {
+                        TaskHaptics.toggleFold()
+                    }
+                    withAnimation(.easeInOut(duration: 0.10)) {
+                        collapsedDropProjectKey = nil
+                        cardDropTarget = nextTarget
+                        combineTargetTodoId = nil
+                    }
                 }
                 return
             }
         }
+
         if collapsedDropProjectKey != nil {
             collapsedDropProjectKey = nil
         }
 
-        guard cardOriginIdx < frozenCardFrames.count else { return }
-        let spacing: CGFloat = selectedProjectFilter == nil ? 2.5 : 3.5
-        let draggedHeight = frozenCardFrames[cardOriginIdx].height
-        let shift = draggedHeight + spacing
+        let resolved = DragReorderMath.resolveStaticDropSlot(
+            cursorY: location.y,
+            originRange: cardOriginIdx...cardOriginIdx,
+            frozenFrames: frozenCardFrames,
+            allowNest: true,
+            groupKeys: selectedProjectFilter == nil ? frozenCardGroupKeys : nil
+        )
 
-        var nextIdx = max(0, min(cardTargetIdx, frozenCardIds.count - 1))
-
-        while nextIdx > 0 {
-            let vfAbove: CGRect
-            if nextIdx <= cardOriginIdx {
-                vfAbove = frozenCardFrames[nextIdx - 1]
-            } else {
-                vfAbove = frozenCardFrames[nextIdx].offsetBy(dx: 0, dy: -shift)
-            }
-            let edge = min(8.5, vfAbove.height * 0.23)
-            if location.y < vfAbove.minY + edge {
-                nextIdx -= 1
-                continue
-            }
-            break
+        let nextCombineId: String?
+        let nextDropTarget: StaticDropTarget
+        switch resolved {
+        case .nestInto(let idx) where idx >= 0 && idx < frozenCardIds.count && frozenCardIds[idx] != todoId:
+            nextCombineId = frozenCardIds[idx]
+            nextDropTarget = .none
+        case .insertBefore, .insertAfter:
+            nextCombineId = nil
+            nextDropTarget = resolved
+        default:
+            nextCombineId = nil
+            nextDropTarget = .none
         }
 
-        while nextIdx + 1 < frozenCardIds.count {
-            let vfBelow: CGRect
-            if nextIdx >= cardOriginIdx {
-                vfBelow = frozenCardFrames[nextIdx + 1]
-            } else {
-                vfBelow = frozenCardFrames[nextIdx].offsetBy(dx: 0, dy: shift)
-            }
-            let edge = min(8.5, vfBelow.height * 0.23)
-            if location.y > vfBelow.maxY - edge {
-                nextIdx += 1
-                continue
-            }
-            break
-        }
-
-        if nextIdx != cardTargetIdx {
-            cardTargetIdx = nextIdx
-        }
-
-        // Hovering inside another 标题卡片's body merges dragged card as the last 主任务 under that 标题!
-        var hitId: String? = nil
-        for idx in frozenCardIds.indices where idx != cardOriginIdx {
-            let otherId = frozenCardIds[idx]
-            guard otherId != todoId else { continue }
-            let disp = DragReorderMath.siblingDisplacement(
-                itemIdx: idx,
-                originIdx: cardOriginIdx,
-                targetIdx: cardTargetIdx,
-                draggedHeight: draggedHeight,
-                spacing: spacing
-            )
-            let vf = frozenCardFrames[idx].offsetBy(dx: 0, dy: disp)
-            guard vf.height > 8 else { continue }
-            let edge = min(8.5, vf.height * 0.23)
-            if location.y >= vf.minY + edge && location.y <= vf.maxY - edge {
-                hitId = otherId
-                break
-            }
-        }
-
-        if combineTargetTodoId != hitId {
-            if hitId != nil {
+        if cardDropTarget != nextDropTarget || combineTargetTodoId != nextCombineId {
+            if nextDropTarget != .none || nextCombineId != nil {
                 TaskHaptics.toggleFold()
             }
-            withAnimation(.easeInOut(duration: 0.12)) {
-                combineTargetTodoId = hitId
+            withAnimation(.easeInOut(duration: 0.10)) {
+                cardDropTarget = nextDropTarget
+                combineTargetTodoId = nextCombineId
             }
         }
     }
@@ -427,23 +385,17 @@ struct TodosView: View {
         guard let dragged = draggingTodoId else { return }
         let combineTarget = combineTargetTodoId
         let collapsedProjKey = collapsedDropProjectKey
-        let originIdx = cardOriginIdx
-        let targetIdx = cardTargetIdx
-        let dy = cardDragOffsetY
-        let frames = frozenCardFrames
+        let dropTarget = cardDropTarget
         let ids = frozenCardIds
 
+        draggingTodoId = nil
+        combineTargetTodoId = nil
+        collapsedDropProjectKey = nil
+        cardDropTarget = .none
+
         if let combineTarget {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                draggingTodoId = nil
-                combineTargetTodoId = nil
-                collapsedDropProjectKey = nil
-                cardDragOffsetY = 0
-            }
             TaskHaptics.toggleFold()
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                 foldStore.setTodoCollapsed(combineTarget, collapsed: false)
                 todoStore.nestMainItem(dragged, into: combineTarget, asSubtaskRelation: nil)
             }
@@ -452,51 +404,24 @@ struct TodosView: View {
 
         if let collapsedProjKey,
            let section = groupedPendingSections.first(where: { $0.id == collapsedProjKey }) {
-            var t = Transaction()
-            t.disablesAnimations = true
-            withTransaction(t) {
-                draggingTodoId = nil
-                combineTargetTodoId = nil
-                collapsedDropProjectKey = nil
-                cardDragOffsetY = 0
-            }
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
                 foldStore.setProjectCollapsed(section.id, collapsed: false)
                 todoStore.moveMainItem(fromId: dragged, toProjectName: section.projectName, projectPath: section.projectPath)
             }
             return
         }
 
-        let residual = DragReorderMath.residualSettleOffset(
-            originIdx: originIdx,
-            targetIdx: targetIdx,
-            dragOffsetY: dy,
-            frozenFrames: frames
-        )
-
-        var t = Transaction()
-        t.disablesAnimations = true
-        withTransaction(t) {
-            if targetIdx != originIdx && targetIdx >= 0 && targetIdx < ids.count {
-                todoStore.reorderMainItem(fromId: dragged, toId: ids[targetIdx])
+        switch dropTarget {
+        case .insertBefore(let idx) where idx >= 0 && idx < ids.count:
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.90)) {
+                todoStore.reorderMainItem(fromId: dragged, relativeToId: ids[idx], insertAfter: false)
             }
-            draggingTodoId = nil
-            combineTargetTodoId = nil
-            collapsedDropProjectKey = nil
-            cardDragOffsetY = 0
-            settlingCardId = dragged
-            settlingCardOffsetY = residual
-        }
-
-        DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) {
-                settlingCardOffsetY = 0
+        case .insertAfter(let idx) where idx >= 0 && idx < ids.count:
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.90)) {
+                todoStore.reorderMainItem(fromId: dragged, relativeToId: ids[idx], insertAfter: true)
             }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
-            if settlingCardId == dragged {
-                settlingCardId = nil
-            }
+        default:
+            break
         }
     }
 
@@ -602,7 +527,7 @@ struct TodosView: View {
         }
     }
 
-    // MARK: - Project Section Reorder
+    // MARK: - Project Section Reorder (Codex-Style Stationary Ghost + Blue Insertion Line)
 
     private func handleProjectDragChanged(sectionKey: String, locationY: CGFloat, startLocationY: CGFloat) {
         if draggingProjectKey == nil {
@@ -611,11 +536,7 @@ struct TodosView: View {
             frozenSectionKeys = keys
             frozenSectionFrames = keys.map { sectionFrameCache.frames[$0] ?? .zero }
             sectionOriginIdx = originIdx
-            sectionTargetIdx = originIdx
-            sectionDragStartY = startLocationY
-            sectionDragOffsetY = 0
-            settlingSectionKey = nil
-            settlingSectionOffsetY = 0
+            sectionDropTarget = .none
             draggingProjectKey = sectionKey
             didJustDragProject = true
             autoScroller.start { docY in
@@ -627,62 +548,55 @@ struct TodosView: View {
     }
 
     private func updateProjectDragPosition(locationY: CGFloat) {
-        let dy = locationY - sectionDragStartY
-        sectionDragOffsetY = dy
-
-        let nextIdx = DragReorderMath.computeTargetIndex(
-            originIdx: sectionOriginIdx,
-            currentTargetIdx: sectionTargetIdx,
-            dragOffsetY: dy,
+        let nextTarget = DragReorderMath.resolveStaticDropSlot(
+            cursorY: locationY,
+            originRange: sectionOriginIdx...sectionOriginIdx,
             frozenFrames: frozenSectionFrames,
-            maxOverlap: 56
+            allowNest: false
         )
-        if nextIdx != sectionTargetIdx {
-            sectionTargetIdx = nextIdx
+        if nextTarget != sectionDropTarget {
+            if nextTarget != .none {
+                TaskHaptics.toggleFold()
+            }
+            withAnimation(.easeInOut(duration: 0.10)) {
+                sectionDropTarget = nextTarget
+            }
         }
     }
 
     private func handleProjectDragEnded() {
         autoScroller.stop()
         guard let draggedKey = draggingProjectKey else { return }
-        let originIdx = sectionOriginIdx
-        let targetIdx = sectionTargetIdx
-        let dy = sectionDragOffsetY
-        let frames = frozenSectionFrames
+        let dropTarget = sectionDropTarget
         let keys = frozenSectionKeys
 
-        let residual = DragReorderMath.residualSettleOffset(
-            originIdx: originIdx,
-            targetIdx: targetIdx,
-            dragOffsetY: dy,
-            frozenFrames: frames
-        )
+        draggingProjectKey = nil
+        sectionDropTarget = .none
 
-        var t = Transaction()
-        t.disablesAnimations = true
-        withTransaction(t) {
-            if targetIdx != originIdx && targetIdx >= 0 && targetIdx < keys.count {
+        switch dropTarget {
+        case .insertBefore(let idx) where idx >= 0 && idx < keys.count:
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
                 projectsStore.reorderProjectGroups(
                     currentVisibleKeys: keys,
                     fromKey: draggedKey,
-                    toKey: keys[targetIdx]
+                    relativeToKey: keys[idx],
+                    insertAfter: false
                 )
             }
-            draggingProjectKey = nil
-            sectionDragOffsetY = 0
-            settlingSectionKey = draggedKey
-            settlingSectionOffsetY = residual
+        case .insertAfter(let idx) where idx >= 0 && idx < keys.count:
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.90)) {
+                projectsStore.reorderProjectGroups(
+                    currentVisibleKeys: keys,
+                    fromKey: draggedKey,
+                    relativeToKey: keys[idx],
+                    insertAfter: true
+                )
+            }
+        default:
+            break
         }
 
-        DispatchQueue.main.async {
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                settlingSectionOffsetY = 0
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
-            if settlingSectionKey == draggedKey {
-                settlingSectionKey = nil
-            }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
             didJustDragProject = false
         }
     }
@@ -856,13 +770,9 @@ struct TodosView: View {
     ) -> some View {
         let isCollapsed = foldStore.isProjectCollapsed(section.id)
         let isDraggingThisSection = draggingProjectKey == section.id
-        let isSettlingThisSection = settlingSectionKey == section.id
+        let sectionDropEdge = dropEdgeForSection(section.id)
         let isDetachTarget = externalStepTargetProjectKey == section.id
         let isCollapsedDropTarget = collapsedDropProjectKey == section.id
-        let containsDraggedCard =
-            (draggingTodoId != nil && section.items.contains(where: { $0.id == draggingTodoId }))
-            || (settlingCardId != nil && section.items.contains(where: { $0.id == settlingCardId }))
-            || (externalStepSourceTodoId != nil && section.items.contains(where: { $0.id == externalStepSourceTodoId }))
         let headerBanner: String? = isDetachTarget ? "⬆ 独立为新标题" : (isCollapsedDropTarget ? "移入此项目" : nil)
 
         VStack(alignment: .leading, spacing: 0) {
@@ -958,34 +868,37 @@ struct TodosView: View {
         }
         .background(
             RoundedRectangle(cornerRadius: 11)
-                .fill((isDraggingThisSection || headerBanner != nil) ? Color.white.opacity(0.065) : Color.white.opacity(0.024))
-                .shadow(
-                    color: isDraggingThisSection ? .black.opacity(0.45) : .clear,
-                    radius: isDraggingThisSection ? 12 : 0,
-                    y: isDraggingThisSection ? 5 : 0
+                .fill(
+                    isDraggingThisSection
+                        ? BlueInsertionLine.accentBlue.opacity(0.05)
+                        : (headerBanner != nil ? Color.white.opacity(0.065) : Color.white.opacity(0.024))
                 )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 11)
                 .strokeBorder(
-                    (isDraggingThisSection || headerBanner != nil) ? TerminalColors.amber.opacity(0.55) : Color.white.opacity(0.06),
-                    lineWidth: (isDraggingThisSection || headerBanner != nil) ? 1.0 : 0.7
+                    isDraggingThisSection
+                        ? BlueInsertionLine.accentBlue.opacity(0.45)
+                        : (headerBanner != nil ? TerminalColors.amber.opacity(0.65) : Color.white.opacity(0.06)),
+                    style: isDraggingThisSection
+                        ? StrokeStyle(lineWidth: 1.0, dash: [4, 3])
+                        : StrokeStyle(lineWidth: headerBanner != nil ? 1.0 : 0.7)
                 )
         )
-        .offset(y: visualOffsetForSection(section.id))
-        .transaction { tx in
-            if isDraggingThisSection {
-                tx.animation = nil
+        .opacity(isDraggingThisSection ? 0.34 : 1.0)
+        .overlay(alignment: .top) {
+            if sectionDropEdge == .top {
+                BlueInsertionLine(leadingInset: 6, trailingInset: 6)
+                    .offset(y: -4)
             }
         }
-        .animation(
-            draggingProjectKey != nil && !isDraggingThisSection
-                ? .interactiveSpring(response: 0.24, dampingFraction: 0.86)
-                : nil,
-            value: sectionTargetIdx
-        )
-        .scaleEffect(isDraggingThisSection ? 1.012 : 1.0)
-        .zIndex((isDraggingThisSection || isSettlingThisSection) ? 110 : (containsDraggedCard ? 95 : 0))
+        .overlay(alignment: .bottom) {
+            if sectionDropEdge == .bottom {
+                BlueInsertionLine(leadingInset: 6, trailingInset: 6)
+                    .offset(y: 4)
+            }
+        }
+        .zIndex((sectionDropEdge != nil || headerBanner != nil) ? 95 : 0)
     }
 
     @ViewBuilder
@@ -1080,7 +993,7 @@ struct TodosView: View {
 
     private func pendingTodoRow(_ item: PersonalTodoItem, cachedRecentProjects: [RecentProject]) -> some View {
         let isDraggingThis = draggingTodoId == item.id
-        let isSettlingThis = settlingCardId == item.id
+        let cardDropEdge = dropEdgeForCard(item.id)
         let isExternalStepSource = externalStepSourceTodoId == item.id
 
         let cardHighlight: CardDropHighlight? = {
@@ -1115,6 +1028,7 @@ struct TodosView: View {
             isCopied: copiedTodoId == item.id,
             showProjectBadge: false,
             isDraggingCard: isDraggingThis,
+            cardDropEdge: cardDropEdge,
             dropHighlight: cardHighlight,
             externalStepFloatingBanner: extFloatingBanner,
             onCardDragChanged: { loc, startLoc in
@@ -1157,20 +1071,7 @@ struct TodosView: View {
                 cardFrameCache.frames[item.id] = frame
             }
         }
-        .offset(y: visualOffsetForCard(item.id))
-        .transaction { tx in
-            if isDraggingThis {
-                tx.animation = nil
-            }
-        }
-        .animation(
-            draggingTodoId != nil && !isDraggingThis
-                ? .interactiveSpring(response: 0.22, dampingFraction: 0.86)
-                : nil,
-            value: cardTargetIdx
-        )
-        .scaleEffect(isDraggingThis ? 1.015 : 1.0)
-        .zIndex((isDraggingThis || isSettlingThis) ? 100 : (isExternalStepSource ? 105 : 0))
+        .zIndex((cardDropEdge != nil || cardHighlight != nil || isExternalStepSource) ? 90 : 0)
     }
 
     // MARK: - 1. Project Filter Bar + 1-Click Undo + Optional AI Filter + RPG Pill

@@ -459,6 +459,31 @@ final class TodoStore: ObservableObject {
         save()
     }
 
+    /// Places `fromId` directly before or after `targetId`, adopting target's project & pin state.
+    /// Used by static insertion-line drag reorder so the drop position matches the blue indicator line 1:1.
+    func reorderMainItem(fromId: String, relativeToId targetId: String, insertAfter: Bool) {
+        guard fromId != targetId,
+              let fromIdx = items.firstIndex(where: { $0.id == fromId }),
+              items.contains(where: { $0.id == targetId }) else { return }
+        recordUndo(label: "拖动排序")
+        var moved = items.remove(at: fromIdx)
+        guard let targetIdx = items.firstIndex(where: { $0.id == targetId }) else {
+            items.insert(moved, at: fromIdx)
+            return
+        }
+        let target = items[targetIdx]
+        if moved.projectName.caseInsensitiveCompare(target.projectName) != .orderedSame {
+            moved.projectName = target.projectName
+            moved.projectPath = target.projectPath
+        }
+        if moved.isPinned != target.isPinned {
+            moved.isPinned = target.isPinned
+        }
+        let insertIdx = insertAfter ? (targetIdx + 1) : targetIdx
+        items.insert(moved, at: insertIdx)
+        save()
+    }
+
     func moveMainItem(fromId: String, toProjectName: String, projectPath: String?, atTop: Bool = false) {
         guard let fromIdx = items.firstIndex(where: { $0.id == fromId }) else { return }
         let needsProjectChange = items[fromIdx].projectName.caseInsensitiveCompare(toProjectName) != .orderedSame

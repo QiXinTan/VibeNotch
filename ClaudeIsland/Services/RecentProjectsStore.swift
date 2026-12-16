@@ -109,6 +109,33 @@ final class RecentProjectsStore: ObservableObject {
         saveOrder()
     }
 
+    /// Places `fromKey` directly before or after `relativeToKey` so static blue-line drop matches 1:1.
+    func reorderProjectGroups(
+        currentVisibleKeys: [String],
+        fromKey: String,
+        relativeToKey: String,
+        insertAfter: Bool
+    ) {
+        let from = fromKey.lowercased()
+        let target = relativeToKey.lowercased()
+        guard from != target else { return }
+
+        var order = manualProjectOrder
+        for key in currentVisibleKeys.map({ $0.lowercased() }) where !order.contains(key) {
+            order.append(key)
+        }
+        guard let fromIdx = order.firstIndex(of: from) else { return }
+        let moved = order.remove(at: fromIdx)
+        guard let targetIdx = order.firstIndex(of: target) else {
+            order.insert(moved, at: fromIdx)
+            return
+        }
+        let insertIdx = insertAfter ? (targetIdx + 1) : targetIdx
+        order.insert(moved, at: insertIdx)
+        manualProjectOrder = order
+        saveOrder()
+    }
+
     func moveProjectGroupToTop(currentVisibleKeys: [String], key: String) {
         let target = key.lowercased()
         var order = manualProjectOrder

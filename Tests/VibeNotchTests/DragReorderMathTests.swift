@@ -72,4 +72,47 @@ struct DragReorderMathTests {
         #expect(DragReorderMath.residualSettleOffset(originIdx: 0, targetIdx: 2, dragOffsetY: 95, frozenFrames: sampleFrames) == 7)
         #expect(DragReorderMath.residualSettleOffset(originIdx: 2, targetIdx: 0, dragOffsetY: -80, frozenFrames: sampleFrames) == 8)
     }
+
+    @Test("resolveStaticDropSlot resolves section midpoints and suppresses no-op origin slots")
+    func resolveStaticDropSlotSections() {
+        // Dragging index 1 (44..84) without nesting:
+        // Hovering own frame -> .none
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 60, originRange: 1...1, frozenFrames: sampleFrames, allowNest: false) == .none)
+        // Hovering bottom half of index 0 (right above origin 1) -> no-op .none
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 30, originRange: 1...1, frozenFrames: sampleFrames, allowNest: false) == .none)
+        // Hovering top half of index 0 -> .insertBefore(0)
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 10, originRange: 1...1, frozenFrames: sampleFrames, allowNest: false) == .insertBefore(index: 0))
+        // Hovering top half of index 2 (right below origin 1) -> no-op .none
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 95, originRange: 1...1, frozenFrames: sampleFrames, allowNest: false) == .none)
+        // Hovering bottom half of index 2 -> .insertAfter(2)
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 120, originRange: 1...1, frozenFrames: sampleFrames, allowNest: false) == .insertAfter(index: 2))
+        // Below last item -> .insertAfter(3)
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 200, originRange: 1...1, frozenFrames: sampleFrames, allowNest: false) == .insertAfter(index: 3))
+    }
+
+    @Test("resolveStaticDropSlot supports top/bottom insertion edges, center nest, subtree origin, and cross-group moves")
+    func resolveStaticDropSlotNestSubtreeAndCrossGroup() {
+        // Subtree origin 0...1 (indices 0 & 1): hovering either 0 or 1 is .none
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 20, originRange: 0...1, frozenFrames: sampleFrames, allowNest: true) == .none)
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 60, originRange: 0...1, frozenFrames: sampleFrames, allowNest: true) == .none)
+        // Top edge of index 2 (88..128) is adjacent to subtree 0...1 in same list -> no-op .none
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 92, originRange: 0...1, frozenFrames: sampleFrames, allowNest: true) == .none)
+        // Middle of index 2 -> .nestInto(2)
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 108, originRange: 0...1, frozenFrames: sampleFrames, allowNest: true) == .nestInto(index: 2))
+        // Bottom edge of index 2 -> .insertAfter(2)
+        #expect(DragReorderMath.resolveStaticDropSlot(cursorY: 124, originRange: 0...1, frozenFrames: sampleFrames, allowNest: true) == .insertAfter(index: 2))
+
+        // Cross-group cards: index 1 is in "projA", index 2 is in "projB"
+        // Dragging index 1 to top edge of index 2 IS a valid cross-project move (.insertBefore(2))!
+        let groups = ["projA", "projA", "projB", "projB"]
+        #expect(
+            DragReorderMath.resolveStaticDropSlot(
+                cursorY: 92,
+                originRange: 1...1,
+                frozenFrames: sampleFrames,
+                allowNest: true,
+                groupKeys: groups
+            ) == .insertBefore(index: 2)
+        )
+    }
 }
