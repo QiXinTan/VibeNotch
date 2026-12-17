@@ -38,8 +38,28 @@ final class TodoFoldStateStore: ObservableObject {
         didSet { saveStringSet(openSubtaskNoteIds, forKey: openSubtaskNotesKey) }
     }
 
+    /// Remembered default AI harness for top quick-add bar (`nil` = "自己").
+    @Published var preferredDraftHarness: AgentHarness? {
+        didSet {
+            defaults.set(preferredDraftHarness?.rawValue ?? Self.selfHarnessSentinel, forKey: preferredDraftHarnessKey)
+        }
+    }
+
+    /// Remembered top AI harness filter on the AI instances tab (`nil` = "全部").
+    @Published var preferredInstancesHarnessFilter: AgentHarness? {
+        didSet {
+            if let raw = preferredInstancesHarnessFilter?.rawValue {
+                defaults.set(raw, forKey: preferredInstancesHarnessKey)
+            } else {
+                defaults.removeObject(forKey: preferredInstancesHarnessKey)
+            }
+        }
+    }
+
     private var noteHeights: [String: Double]
     private let defaults: UserDefaults
+
+    private static let selfHarnessSentinel = "__self__"
 
     private let collapsedProjectsKey: String
     private let collapsedTodosKey: String
@@ -48,6 +68,8 @@ final class TodoFoldStateStore: ObservableObject {
     private let openTopicNotesKey: String
     private let openSubtaskNotesKey: String
     private let noteHeightsKey: String
+    private let preferredDraftHarnessKey: String
+    private let preferredInstancesHarnessKey: String
 
     init(defaults: UserDefaults = .standard, keyPrefix: String = "vibenotch.ui.") {
         self.defaults = defaults
@@ -58,6 +80,8 @@ final class TodoFoldStateStore: ObservableObject {
         let openTopicKey = keyPrefix + "openTopicNoteIds"
         let openSubKey = keyPrefix + "openSubtaskNoteIds"
         let heightsKey = keyPrefix + "noteHeights"
+        let draftHarnessKey = keyPrefix + "preferredDraftHarness"
+        let instancesHarnessKey = keyPrefix + "preferredInstancesHarnessFilter"
 
         self.collapsedProjectsKey = cProjKey
         self.collapsedTodosKey = cTodoKey
@@ -66,6 +90,8 @@ final class TodoFoldStateStore: ObservableObject {
         self.openTopicNotesKey = openTopicKey
         self.openSubtaskNotesKey = openSubKey
         self.noteHeightsKey = heightsKey
+        self.preferredDraftHarnessKey = draftHarnessKey
+        self.preferredInstancesHarnessKey = instancesHarnessKey
 
         self.collapsedProjectKeys = Set(defaults.stringArray(forKey: cProjKey) ?? [])
         self.collapsedTodoIds = Set(defaults.stringArray(forKey: cTodoKey) ?? [])
@@ -74,6 +100,22 @@ final class TodoFoldStateStore: ObservableObject {
         self.openTopicNoteIds = Set(defaults.stringArray(forKey: openTopicKey) ?? [])
         self.openSubtaskNoteIds = Set(defaults.stringArray(forKey: openSubKey) ?? [])
         self.noteHeights = defaults.dictionary(forKey: heightsKey) as? [String: Double] ?? [:]
+
+        if let savedDraftRaw = defaults.string(forKey: draftHarnessKey) {
+            if savedDraftRaw == Self.selfHarnessSentinel {
+                self.preferredDraftHarness = nil
+            } else {
+                self.preferredDraftHarness = AgentHarness(rawValue: savedDraftRaw) ?? .claudeCode
+            }
+        } else {
+            self.preferredDraftHarness = .claudeCode
+        }
+
+        if let savedInstancesRaw = defaults.string(forKey: instancesHarnessKey) {
+            self.preferredInstancesHarnessFilter = AgentHarness(rawValue: savedInstancesRaw)
+        } else {
+            self.preferredInstancesHarnessFilter = nil
+        }
     }
 
     // MARK: - Project Group Fold

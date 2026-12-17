@@ -66,7 +66,6 @@ struct TodosView: View {
 
     // Smart New-Title & Pure-Indentation Task Builder Composer State
     @State private var draftProject: String = ""
-    @State private var draftHarness: AgentHarness? = .claudeCode
     @State private var newTodoText: String = ""
     @State private var showDraftTopicNote: Bool = false
     @State private var draftTopicNote: String = ""
@@ -964,7 +963,7 @@ struct TodosView: View {
                 rawTitle: trimmed,
                 defaultProject: section.projectName,
                 projectPath: section.projectPath,
-                sourceHarness: draftHarness
+                sourceHarness: foldStore.preferredDraftHarness
             )
         }
         inlineProjectAddText = ""
@@ -1312,10 +1311,10 @@ struct TodosView: View {
     }
 
     private func draftAssigneePill(title: String, color: Color, value: AgentHarness?) -> some View {
-        let isSelected = draftHarness == value
+        let isSelected = foldStore.preferredDraftHarness == value
         return Button {
             TaskHaptics.toggleFold()
-            draftHarness = value
+            foldStore.preferredDraftHarness = value
         } label: {
             HStack(spacing: 3) {
                 Circle()
@@ -1936,7 +1935,7 @@ struct TodosView: View {
                     defaultProject: targetProject,
                     projectPath: matchedProj?.path,
                     notes: normalizedDraftNote,
-                    sourceHarness: draftHarness,
+                    sourceHarness: foldStore.preferredDraftHarness,
                     initialSubtasks: builtSubtasks
                 ) {
                     projectsStore.recordUsage(projectName: created.projectName)
@@ -1972,7 +1971,7 @@ struct TodosView: View {
                     defaultProject: targetProject,
                     projectPath: matchedProj?.path,
                     notes: normalizedDraftNote,
-                    sourceHarness: draftHarness,
+                    sourceHarness: foldStore.preferredDraftHarness,
                     initialSubtasks: subtasks
                 ) {
                     projectsStore.recordUsage(projectName: created.projectName)
@@ -1993,7 +1992,7 @@ struct TodosView: View {
                 defaultProject: targetProject,
                 projectPath: matchedProj?.path,
                 notes: normalizedDraftNote,
-                sourceHarness: draftHarness
+                sourceHarness: foldStore.preferredDraftHarness
             ) {
                 projectsStore.recordUsage(projectName: created.projectName)
                 newTodoText = ""

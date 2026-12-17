@@ -11,8 +11,11 @@ import SwiftUI
 struct ClaudeInstancesView: View {
     @ObservedObject var sessionMonitor: ClaudeSessionMonitor
     @ObservedObject var viewModel: NotchViewModel
+    @ObservedObject private var foldStore = TodoFoldStateStore.shared
 
-    @State private var selectedHarness: AgentHarness? = nil
+    private var selectedHarness: AgentHarness? {
+        foldStore.preferredInstancesHarnessFilter
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,7 +45,7 @@ struct ClaudeInstancesView: View {
                 count: sessionMonitor.instances.count,
                 isSelected: selectedHarness == nil
             ) {
-                selectedHarness = nil
+                foldStore.preferredInstancesHarnessFilter = nil
             }
 
             ForEach(AgentHarness.allCases) { harness in
@@ -53,7 +56,7 @@ struct ClaudeInstancesView: View {
                     count: count,
                     isSelected: selectedHarness == harness
                 ) {
-                    selectedHarness = (selectedHarness == harness) ? nil : harness
+                    foldStore.preferredInstancesHarnessFilter = (selectedHarness == harness) ? nil : harness
                 }
             }
 
