@@ -84,29 +84,24 @@ struct TodoFoldStateStoreTests {
         }
     }
 
-    @Test("Top AI harness selection persists across reloads including explicit nil (self) vs default")
+    @Test("Top AI location tag selection persists across reloads including explicit nil (self) vs default")
     func preferredHarnessSelectionPersistsAcrossReloads() throws {
         try withIsolatedDefaults { defaults in
             let prefix = "test.harness."
 
-            // Fresh store defaults to .claudeCode for quick-add and nil ("全部") for AI instances filter
+            // Fresh store defaults to .claudeCode for quick-add AI location tag
             let initial = TodoFoldStateStore(defaults: defaults, keyPrefix: prefix)
             #expect(initial.preferredDraftHarness == .claudeCode)
-            #expect(initial.preferredInstancesHarnessFilter == nil)
 
-            // Select AGY and Codex filter -> persisted
+            // Select AGY -> persisted
             initial.preferredDraftHarness = .antigravity
-            initial.preferredInstancesHarnessFilter = .codex
             let reloaded1 = TodoFoldStateStore(defaults: defaults, keyPrefix: prefix)
             #expect(reloaded1.preferredDraftHarness == .antigravity)
-            #expect(reloaded1.preferredInstancesHarnessFilter == .codex)
 
-            // Explicitly select "自己" (nil) and "全部" (nil) -> persists nil instead of reverting to .claudeCode
+            // Explicitly select "自己" (nil) -> persists nil instead of reverting to .claudeCode
             reloaded1.preferredDraftHarness = nil
-            reloaded1.preferredInstancesHarnessFilter = nil
             let reloaded2 = TodoFoldStateStore(defaults: defaults, keyPrefix: prefix)
             #expect(reloaded2.preferredDraftHarness == nil)
-            #expect(reloaded2.preferredInstancesHarnessFilter == nil)
 
             // Select Codex -> persisted
             reloaded2.preferredDraftHarness = .codex

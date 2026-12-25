@@ -107,7 +107,7 @@ struct AchievementToastBanner: View {
         .background(
             ZStack {
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(red: 0.08, green: 0.09, blue: 0.11).opacity(0.95))
+                    .fill(TerminalColors.catMidnightDeep.opacity(0.95))
 
                 RoundedRectangle(cornerRadius: 12)
                     .fill(
@@ -207,11 +207,11 @@ struct CelebrationConfettiOverlay: View {
 
     private func paletteColor(_ idx: Int) -> Color {
         switch idx {
-        case 0: return event.rarity.accentColor
-        case 1: return event.rarity.secondaryColor
+        case 0: return TerminalColors.catLavender
+        case 1: return TerminalColors.catPink
         case 2: return TerminalColors.green
-        case 3: return Color(red: 0.45, green: 0.86, blue: 1.0)
-        default: return Color(red: 1.0, green: 0.90, blue: 0.55)
+        case 3: return TerminalColors.blue
+        default: return TerminalColors.amber
         }
     }
 

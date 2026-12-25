@@ -17,9 +17,9 @@ struct NotchMenuView: View {
     @ObservedObject private var updateManager = UpdateManager.shared
     @ObservedObject private var screenSelector = ScreenSelector.shared
     @ObservedObject private var soundSelector = SoundSelector.shared
+    @ObservedObject private var wallpaperManager = ThemeWallpaperManager.shared
     @ObservedObject private var powerManager = PowerSleepManager.shared
     @ObservedObject private var floatingWindow = FloatingTodoWindowController.shared
-    @State private var hooksInstalled: Bool = false
     @State private var launchAtLogin: Bool = false
     @State private var memoryMB: Double = 0
 
@@ -108,9 +108,9 @@ struct NotchMenuView: View {
                     .padding(.vertical, 4)
 
                 // Appearance settings
+                ThemeWallpaperPickerRow(manager: wallpaperManager)
                 ScreenPickerRow(screenSelector: screenSelector)
                 SoundPickerRow(soundSelector: soundSelector)
-                ClaudeDirPickerRow()
 
                 Divider()
                     .background(Color.white.opacity(0.08))
@@ -135,20 +135,6 @@ struct NotchMenuView: View {
                     }
                 }
 
-                MenuToggleRow(
-                    icon: "arrow.triangle.2.circlepath",
-                    label: "Claude Code Hooks",
-                    isOn: hooksInstalled
-                ) {
-                    if hooksInstalled {
-                        HookInstaller.uninstall()
-                        hooksInstalled = false
-                    } else {
-                        HookInstaller.installIfNeeded()
-                        hooksInstalled = true
-                    }
-                }
-
                 AccessibilityRow(isEnabled: AXIsProcessTrusted())
 
                 Divider()
@@ -165,6 +151,16 @@ struct NotchMenuView: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(TerminalColors.catCardGlass)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(TerminalColors.catCardBorder, lineWidth: 0.75)
+            )
+            .padding(.horizontal, 6)
+            .padding(.vertical, 6)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
@@ -178,9 +174,9 @@ struct NotchMenuView: View {
     }
 
     private func refreshStates() {
-        hooksInstalled = HookInstaller.isInstalled()
         launchAtLogin = SMAppService.mainApp.status == .enabled
         screenSelector.refreshScreens()
+        wallpaperManager.reloadCustomWallpapers()
         memoryMB = PowerSleepManager.currentMemoryFootprintMB()
     }
 }

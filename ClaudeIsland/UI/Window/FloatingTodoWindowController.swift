@@ -33,11 +33,21 @@ private final class FloatingTodoPanel: NSPanel {
     }
 }
 
+enum FloatingWindowTab: String, Equatable {
+    case todos
+    case diary
+}
+
 @MainActor
 final class FloatingTodoWindowController: NSWindowController, NSWindowDelegate, ObservableObject {
     static let shared = FloatingTodoWindowController()
 
     @Published private(set) var isVisible: Bool = false
+    @Published var activeTab: FloatingWindowTab {
+        didSet {
+            UserDefaults.standard.set(activeTab.rawValue, forKey: Self.tabKey)
+        }
+    }
     @Published var isAlwaysOnTop: Bool {
         didSet {
             UserDefaults.standard.set(isAlwaysOnTop, forKey: Self.pinKey)
@@ -55,6 +65,7 @@ final class FloatingTodoWindowController: NSWindowController, NSWindowDelegate, 
     private static let visibleKey = "vibenotch.floatingWindow.visible"
     private static let pinKey = "vibenotch.floatingWindow.alwaysOnTop"
     private static let opacityKey = "vibenotch.floatingWindow.opacity"
+    private static let tabKey = "vibenotch.floatingWindow.activeTab"
 
     private let opacitySteps: [Double] = [1.0, 0.90, 0.78]
     private var releaseWindowWork: DispatchWorkItem?
@@ -66,6 +77,8 @@ final class FloatingTodoWindowController: NSWindowController, NSWindowDelegate, 
     private init() {
         let savedPin = UserDefaults.standard.object(forKey: Self.pinKey) as? Bool ?? true
         let savedOpacity = UserDefaults.standard.object(forKey: Self.opacityKey) as? Double ?? 0.96
+        let savedTabRaw = UserDefaults.standard.string(forKey: Self.tabKey) ?? FloatingWindowTab.todos.rawValue
+        self.activeTab = FloatingWindowTab(rawValue: savedTabRaw) ?? .todos
         self.isAlwaysOnTop = savedPin
         self.windowOpacity = savedOpacity
         super.init(window: nil)
@@ -84,7 +97,10 @@ final class FloatingTodoWindowController: NSWindowController, NSWindowDelegate, 
         }
     }
 
-    func show(activate: Bool = true) {
+    func show(activate: Bool = true, tab: FloatingWindowTab? = nil) {
+        if let tab {
+            activeTab = tab
+        }
         releaseWindowWork?.cancel()
         releaseWindowWork = nil
 
@@ -253,6 +269,9 @@ final class FloatingTodoWindowController: NSWindowController, NSWindowDelegate, 
 private struct FloatingTodoWindowView: View {
     @ObservedObject var controller: FloatingTodoWindowController
     @ObservedObject private var todoStore = TodoStore.shared
+    @ObservedObject private var diaryStore = DiaryStore.shared
+    @ObservedObject private var wallpaperManager = ThemeWallpaperManager.shared
+    @State private var showWallpaperDrawer: Bool = false
 
     private var opacityPercentText: String {
         "\(Int((controller.windowOpacity * 100).rounded()))%"
@@ -264,24 +283,58 @@ private struct FloatingTodoWindowView: View {
             ZStack {
                 WindowDragHandleView()
 
-                HStack(spacing: 7) {
-                    ClaudeCrabIcon(size: 13, animateLegs: false)
+                HStack(spacing: 6) {
+                    StarCatIcon(size: 15)
 
-                    Text("VibeNotch 待办")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.90))
+                    // Segmented Tab Switcher: 待办 vs 日记 (分篇切换)
+                    HStack(spacing: 3.5) {
+                        floatingTabPill(
+                            icon: "pawprint.fill",
+                            title: "待办",
+                            badgeText: todoStore.pendingCount > 0 ? "\(todoStore.pendingCount)" : nil,
+                            badgeColor: TerminalColors.amber,
+                            isActive: controller.activeTab == .todos
+                        ) {
+                            TaskHaptics.toggleFold()
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                                controller.activeTab = .todos
+                            }
+                        }
 
-                    if todoStore.pendingCount > 0 {
-                        Text("\(todoStore.pendingCount)")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(.black.opacity(0.8))
-                            .padding(.horizontal, 5.5)
-                            .padding(.vertical, 1.5)
-                            .background(TerminalColors.amber)
-                            .clipShape(Capsule())
+                        floatingTabPill(
+                            icon: "sparkles",
+                            title: "日记",
+                            badgeText: diaryStore.hasEntryForToday ? "✓" : nil,
+                            badgeColor: TerminalColors.green,
+                            isActive: controller.activeTab == .diary
+                        ) {
+                            TaskHaptics.toggleFold()
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                                controller.activeTab = .diary
+                            }
+                        }
                     }
 
                     Spacer()
+
+                    // Cat Wallpaper Switcher toggle
+                    Button {
+                        TaskHaptics.toggleFold()
+                        wallpaperManager.reloadCustomWallpapers()
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                            showWallpaperDrawer.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(showWallpaperDrawer ? TerminalColors.catLavender : .white.opacity(0.55))
+                            .frame(width: 22, height: 22)
+                            .background(showWallpaperDrawer ? TerminalColors.catLavender.opacity(0.18) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("更换猫猫背景 / 调整文字遮罩")
 
                     // Always-on-top pin toggle
                     Button {
@@ -289,7 +342,7 @@ private struct FloatingTodoWindowView: View {
                     } label: {
                         Image(systemName: controller.isAlwaysOnTop ? "pin.fill" : "pin")
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(controller.isAlwaysOnTop ? TerminalColors.amber : .white.opacity(0.42))
+                            .foregroundColor(controller.isAlwaysOnTop ? TerminalColors.amber : .white.opacity(0.48))
                             .frame(width: 22, height: 22)
                             .background(controller.isAlwaysOnTop ? TerminalColors.amber.opacity(0.14) : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -308,10 +361,10 @@ private struct FloatingTodoWindowView: View {
                             Text(opacityPercentText)
                                 .font(.system(size: 9, weight: .medium, design: .monospaced))
                         }
-                        .foregroundColor(.white.opacity(0.55))
+                        .foregroundColor(.white.opacity(0.65))
                         .padding(.horizontal, 5)
                         .frame(height: 22)
-                        .background(Color.white.opacity(0.06))
+                        .background(TerminalColors.catCardGlassSubtle)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                     }
@@ -324,7 +377,7 @@ private struct FloatingTodoWindowView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.48))
+                            .foregroundColor(.white.opacity(0.55))
                             .frame(width: 22, height: 22)
                             .contentShape(Rectangle())
                     }
@@ -336,21 +389,76 @@ private struct FloatingTodoWindowView: View {
             .frame(height: 36)
 
             Divider()
-                .background(Color.white.opacity(0.08))
+                .background(TerminalColors.catCardBorder)
 
-            // Live shared TodosView
-            TodosView(todoStore: todoStore)
+            if showWallpaperDrawer {
+                WallpaperSwitcherPanel(manager: wallpaperManager)
+                    .padding(.horizontal, 10)
+                    .padding(.top, 8)
+                    .padding(.bottom, 4)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+
+            // Live shared TodosView or DiaryView
+            Group {
+                switch controller.activeTab {
+                case .todos:
+                    TodosView(todoStore: todoStore)
+                case .diary:
+                    DiaryView(diaryStore: diaryStore)
+                }
+            }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 15)
-                .fill(Color(red: 0.055, green: 0.058, blue: 0.070))
-        )
+        .background {
+            ThemeWallpaperBackdrop(manager: wallpaperManager)
+        }
         .overlay(
             RoundedRectangle(cornerRadius: 15)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.9)
+                .strokeBorder(TerminalColors.catLavender.opacity(0.28), lineWidth: 0.9)
         )
         .clipShape(RoundedRectangle(cornerRadius: 15))
         .preferredColorScheme(.dark)
+    }
+
+    private func floatingTabPill(
+        icon: String,
+        title: String,
+        badgeText: String?,
+        badgeColor: Color,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 3.5) {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(isActive ? TerminalColors.catMidnightDeep.opacity(0.82) : TerminalColors.catLavender.opacity(0.85))
+                Text(title)
+                    .font(.system(size: 11, weight: isActive ? .semibold : .medium))
+                if let badgeText {
+                    Text(badgeText)
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(isActive ? TerminalColors.catMidnightDeep.opacity(0.75) : badgeColor)
+                }
+            }
+            .foregroundColor(isActive ? TerminalColors.catMidnightDeep : TerminalColors.catStarlight.opacity(0.78))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                isActive
+                    ? Color(red: 0.92, green: 0.90, blue: 1.0)
+                    : TerminalColors.catCardGlassSubtle
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isActive ? TerminalColors.catLavender.opacity(0.5) : TerminalColors.catCardBorder,
+                        lineWidth: 0.65
+                    )
+            )
+            .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 }
 

@@ -478,18 +478,16 @@ private struct FloatingReminderToastView: View {
             ForEach(manager.activeAlerts.prefix(3)) { alert in
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 6) {
-                        Image(systemName: "bell.badge.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(TerminalColors.amber)
+                        StarCatIcon(size: 14)
 
                         Text(alert.projectName)
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(TerminalColors.amber.opacity(0.92))
+                            .foregroundColor(TerminalColors.amber.opacity(0.95))
                             .lineLimit(1)
 
-                        Text("· 定时提醒")
+                        Text("· 猫猫提醒")
                             .font(.system(size: 10))
-                            .foregroundColor(.white.opacity(0.45))
+                            .foregroundColor(TerminalColors.catLavender.opacity(0.75))
 
                         Spacer()
 
@@ -568,11 +566,11 @@ private struct FloatingReminderToastView: View {
                 .padding(.vertical, 10)
                 .background(
                     RoundedRectangle(cornerRadius: 13)
-                        .fill(Color(red: 0.08, green: 0.085, blue: 0.105).opacity(0.96))
+                        .fill(TerminalColors.catMidnightDeep.opacity(0.95))
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 13)
-                        .strokeBorder(TerminalColors.amber.opacity(0.55), lineWidth: 1.0)
+                        .strokeBorder(TerminalColors.catLavender.opacity(0.55), lineWidth: 1.0)
                 )
                 .shadow(color: .black.opacity(0.55), radius: 12, y: 4)
             }

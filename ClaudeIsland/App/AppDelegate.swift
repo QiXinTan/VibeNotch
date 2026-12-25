@@ -18,7 +18,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKeyHandlerRef: EventHandlerRef?
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var cancellables = Set<AnyCancellable>()
-    private var latestSessions: [SessionState] = []
     private var distributedReopenObserver: NSObjectProtocol?
 
     private static let reopenNotificationName = Notification.Name("com.vibenotch.multi.reopen")
@@ -121,7 +120,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         PowerSleepManager.shared.stop()
         TaskReminderManager.shared.stop()
-        MultiHarnessMonitor.shared.stop()
         for ref in hotKeyRefs {
             UnregisterEventHotKey(ref)
         }
@@ -130,8 +128,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         screenObserver = nil
 
-        // Drain all async background persistence queues before exit so no recent note/edit is lost
+        // Drain all async background persistence queues before exit so no recent note/diary/edit is lost
         TodoStore.shared.flushSync()
+        DiaryStore.shared.flushSync()
         RecentProjectsStore.shared.flushSync()
         TaskRewardEngine.shared.flushSync()
         UserDefaults.standard.synchronize()
@@ -172,16 +171,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func observeStatusUpdates() {
-        NotificationCenter.default.publisher(for: .vibeNotchSessionsDidUpdate)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] note in
-                if let sessions = note.userInfo?["sessions"] as? [SessionState] {
-                    self?.latestSessions = sessions
-                    self?.updateStatusItem()
-                }
-            }
-            .store(in: &cancellables)
-
         TodoStore.shared.$items
             .map { items in items.reduce(into: 0) { if !$1.isCompleted { $0 += 1 } } }
             .removeDuplicates()
@@ -211,19 +200,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button else { return }
 
         let isHibernating = PowerSleepManager.shared.isHibernating
-        let waiting = latestSessions.filter { $0.phase.isWaitingForApproval }.count
-        let active = latestSessions.filter { $0.phase.isActive }.count
         let todos = TodoStore.shared.pendingCount
 
         var parts: [String] = []
         if isHibernating {
-            parts.append("🌙")
+            parts.append("🌙🐱")
             if todos > 0 { parts.append("\(todos)") }
         } else {
-            if waiting > 0 { parts.append("🔔\(waiting)") }
-            if active > 0 { parts.append("🤖\(active)") }
-            if todos > 0 { parts.append("👤\(todos)") }
-            if parts.isEmpty { parts.append("✦") }
+            if todos > 0 {
+                parts.append("🐱\(todos)")
+            } else {
+                parts.append("🐾")
+            }
         }
         button.title = " " + parts.joined(separator: " ")
 
@@ -232,7 +220,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let modeText = isHibernating ? "休眠省电中" : "运行中"
 
         let summary = NSMenuItem(
-            title: "VibeNotch · \(modeText) · 待办 \(todos) · 内存 \(memMB)",
+            title: "VibeNotch 猫猫记事本 · \(modeText) · 待办 \(todos) · 内存 \(memMB)",
             action: nil,
             keyEquivalent: ""
         )
@@ -253,12 +241,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         todosItem.target = self
         menu.addItem(todosItem)
 
+        let diaryItem = NSMenuItem(title: "打开「每日日记」(⌥⇧J)", action: #selector(menuOpenDiary), keyEquivalent: "")
+        diaryItem.target = self
+        menu.addItem(diaryItem)
+
         let sleepTitle = isHibernating ? "☀️ 唤醒并打开待办" : "🌙 立即休眠（释放内存 & 省电）"
         let sleepItem = NSMenuItem(title: sleepTitle, action: #selector(menuToggleSleep), keyEquivalent: "")
         sleepItem.target = self
         menu.addItem(sleepItem)
 
-        let settingsItem = NSMenuItem(title: "打开设置（休眠 / 屏幕 / 提示音）", action: #selector(menuOpenSettings), keyEquivalent: "")
+        let wallpaperItem = NSMenuItem(title: "更换猫猫背景 / 壁纸…", action: #selector(menuOpenWallpaperSettings), keyEquivalent: "")
+        wallpaperItem.target = self
+        menu.addItem(wallpaperItem)
+
+        let settingsItem = NSMenuItem(title: "打开设置（壁纸 / 休眠 / 屏幕 / 提示音）", action: #selector(menuOpenSettings), keyEquivalent: "")
         settingsItem.target = self
         menu.addItem(settingsItem)
 
@@ -307,6 +303,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func menuOpenDiary() {
+        Task { @MainActor in
+            PowerSleepManager.shared.wakeIfNeeded()
+            if FloatingTodoWindowController.shared.isVisible {
+                FloatingTodoWindowController.shared.show(activate: true, tab: .diary)
+            } else {
+                windowController?.viewModel.showDiary()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+    }
+
+    @objc private func menuOpenWallpaperSettings() {
+        Task { @MainActor in
+            PowerSleepManager.shared.wakeIfNeeded()
+            ThemeWallpaperManager.shared.reloadCustomWallpapers()
+            ThemeWallpaperManager.shared.isPickerExpanded = true
+            guard let vm = windowController?.viewModel else { return }
+            vm.contentType = .menu
+            if vm.status != .opened {
+                vm.notchOpen(reason: .click)
+            }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     @objc private func menuOpenSettings() {
         Task { @MainActor in
             guard let vm = windowController?.viewModel else { return }
@@ -350,6 +372,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             AppDelegate.shared?.menuOpenTodos()
                         } else if triggeredId == 3 {
                             AppDelegate.shared?.menuToggleFloatingWindow()
+                        } else if triggeredId == 4 {
+                            AppDelegate.shared?.menuOpenDiary()
                         }
                     }
                 }
@@ -380,6 +404,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var ref3: EventHotKeyRef?
         if RegisterEventHotKey(UInt32(kVK_ANSI_F), mods, EventHotKeyID(signature: signature, id: 3), GetApplicationEventTarget(), 0, &ref3) == noErr, let ref3 {
             hotKeyRefs.append(ref3)
+        }
+
+        // ⌥⇧J -> Open Daily Diary (Journal)
+        var ref4: EventHotKeyRef?
+        if RegisterEventHotKey(UInt32(kVK_ANSI_J), mods, EventHotKeyID(signature: signature, id: 4), GetApplicationEventTarget(), 0, &ref4) == noErr, let ref4 {
+            hotKeyRefs.append(ref4)
         }
     }
 

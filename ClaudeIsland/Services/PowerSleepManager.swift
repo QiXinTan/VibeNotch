@@ -3,10 +3,9 @@
 //  VibeNotchMulti
 //
 //  Smart Idle Sleep & One-Click Deep Hibernation Coordinator:
-//  - Runs AI session polling strictly ON-DEMAND (only while viewing the "AI 状态" tab)
 //  - Automatically hibernates after all panels close or when the display sleeps
 //  - Stops global mouse-move hooks during hibernation / low-power mode (0 cursor wakeups)
-//  - Releases hidden window GPU backing surfaces & purges transient session/chat caches
+//  - Releases hidden window GPU backing surfaces & flushes pending notebook saves
 //  - Keeps exact-deadline scheduled reminders and instant click/hotkey wake 100% active
 //
 
@@ -49,7 +48,6 @@ final class PowerSleepManager: ObservableObject {
     private static let disableHoverKey = "vibenotch.power.disableHoverWake"
 
     private var isNotchOpened = false
-    private var isNotchShowingAI = false
     private var isFloatingWindowVisible = false
     private var isDeepHibernating = false
     private var autoSleepWork: DispatchWorkItem?
@@ -129,9 +127,8 @@ final class PowerSleepManager: ObservableObject {
 
     // MARK: - Panel Lifecycle Hooks
 
-    func updateNotchState(opened: Bool, showingAI: Bool) {
+    func updateNotchState(opened: Bool) {
         isNotchOpened = opened
-        isNotchShowingAI = opened && showingAI
 
         if opened {
             wakeIfNeeded()
@@ -139,7 +136,6 @@ final class PowerSleepManager: ObservableObject {
             scheduleAutoSleepIfIdle()
         }
 
-        syncAIMonitoring()
         TaskReminderManager.shared.setVisibleWindowActive(isNotchOpened || isFloatingWindowVisible)
     }
 
@@ -195,7 +191,6 @@ final class PowerSleepManager: ObservableObject {
                 FloatingTodoWindowController.shared.releaseHiddenWindowIfNeeded()
             }
             isNotchOpened = false
-            isNotchShowingAI = false
             isFloatingWindowVisible = false
         } else if !isFloatingWindowVisible {
             FloatingTodoWindowController.shared.releaseHiddenWindowIfNeeded()
@@ -204,18 +199,13 @@ final class PowerSleepManager: ObservableObject {
         isDeepHibernating = true
         isHibernating = true
 
-        // 1. Stop global mouse-move monitor (click-on-notch & hotkeys ⌥⇧N / ⌥⇧F remain active!)
+        // 1. Stop global mouse-move monitor (click-on-notch & hotkeys ⌥⇧N / ⌥⇧F / ⌥⇧J remain active!)
         EventMonitors.shared.setMouseMoveTrackingEnabled(false)
 
-        // 2. Stop AI polling & purge cached session/chat memory
-        MultiHarnessMonitor.shared.pauseAndPurgeCache()
-        ChatHistoryManager.shared.purgeInactiveCache()
-        Task {
-            await SessionStore.shared.stopPeriodicStatusCheck()
-        }
-
-        // 3. Flush pending debounced note saves & stop UI countdown timer
+        // 2. Flush pending debounced note/diary saves & release wallpaper thumbnails
         TodoStore.shared.flushPendingSave()
+        DiaryStore.shared.flushPendingSave()
+        ThemeWallpaperManager.shared.purgeTransientThumbnails()
         TaskReminderManager.shared.setVisibleWindowActive(false)
     }
 
@@ -233,7 +223,7 @@ final class PowerSleepManager: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 25.0, execute: work)
     }
 
-    /// Lightweight automatic idle sleep: frees caches & hidden window surfaces while keeping hover-wake if enabled
+    /// Lightweight automatic idle sleep: frees hidden window surfaces while keeping hover-wake if enabled
     private func enterIdleSleep() {
         guard !isNotchOpened && !isFloatingWindowVisible else { return }
         isHibernating = true
@@ -241,31 +231,12 @@ final class PowerSleepManager: ObservableObject {
         // Release hidden floating window SwiftUI/CoreAnimation backing store
         FloatingTodoWindowController.shared.releaseHiddenWindowIfNeeded()
 
-        // Purge AI polling & chat history memory
-        MultiHarnessMonitor.shared.pauseAndPurgeCache()
-        ChatHistoryManager.shared.purgeInactiveCache()
-        Task {
-            await SessionStore.shared.stopPeriodicStatusCheck()
-        }
-
-        // Flush pending debounced note saves & stop mouse-move hook if user enabled Low-Power mode
+        // Flush pending debounced note/diary saves & release transient wallpaper thumbnails
         TodoStore.shared.flushPendingSave()
+        DiaryStore.shared.flushPendingSave()
+        ThemeWallpaperManager.shared.purgeTransientThumbnails()
         syncMouseMoveMonitor()
         TaskReminderManager.shared.setVisibleWindowActive(false)
-    }
-
-    private func syncAIMonitoring() {
-        if isNotchShowingAI {
-            MultiHarnessMonitor.shared.start(interval: 3.0)
-            Task {
-                await SessionStore.shared.startPeriodicStatusCheck()
-            }
-        } else {
-            MultiHarnessMonitor.shared.stop()
-            Task {
-                await SessionStore.shared.stopPeriodicStatusCheck()
-            }
-        }
     }
 
     private func syncMouseMoveMonitor() {

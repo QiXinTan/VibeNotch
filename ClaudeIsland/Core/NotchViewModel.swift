@@ -24,17 +24,15 @@ enum NotchOpenReason {
 }
 
 enum NotchContentType: Equatable {
-    case instances
     case todos
+    case diary
     case menu
-    case chat(SessionState)
 
     var id: String {
         switch self {
-        case .instances: return "instances"
         case .todos: return "todos"
+        case .diary: return "diary"
         case .menu: return "menu"
-        case .chat(let session): return "chat-\(session.sessionId)"
         }
     }
 }
@@ -52,7 +50,7 @@ class NotchViewModel: ObservableObject {
 
     private let screenSelector = ScreenSelector.shared
     private let soundSelector = SoundSelector.shared
-    private let claudeDirSelector = ClaudeDirSelector.shared
+    private let wallpaperManager = ThemeWallpaperManager.shared
 
     // MARK: - Geometry
 
@@ -67,31 +65,27 @@ class NotchViewModel: ObservableObject {
     /// Dynamic opened size based on content type
     var openedSize: CGSize {
         switch contentType {
-        case .chat:
-            // Large size for chat view
-            return CGSize(
-                width: min(screenRect.width * 0.5, 600),
-                height: 580
-            )
         case .menu:
-            // Base height covers all static rows (Back, 3 picker rows, 3 toggles,
-            // Accessibility, Update, GitHub, Quit + 4 dividers + padding).
-            // Picker expansion deltas added on top when expanded.
+            // Base height covers all static rows (Back, Floating Window, Power toggles,
+            // Screen & Sound pickers, Launch at Login, Accessibility, Quit + dividers).
             return CGSize(
                 width: min(screenRect.width * 0.4, 480),
-                height: 540
-                    + screenSelector.expandedPickerHeight
-                    + soundSelector.expandedPickerHeight
-                    + claudeDirSelector.expandedPickerHeight
-            )
-        case .instances:
-            return CGSize(
-                width: min(screenRect.width * 0.44, 520),
-                height: 390
+                height: min(
+                    screenRect.height * 0.80,
+                    485
+                        + screenSelector.expandedPickerHeight
+                        + soundSelector.expandedPickerHeight
+                        + wallpaperManager.expandedPickerHeight
+                )
             )
         case .todos:
             return CGSize(
                 width: min(screenRect.width * 0.48, 560),
+                height: min(screenRect.height * 0.72, 660)
+            )
+        case .diary:
+            return CGSize(
+                width: min(screenRect.width * 0.50, 580),
                 height: min(screenRect.height * 0.72, 660)
             )
         }
@@ -131,7 +125,11 @@ class NotchViewModel: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
-        claudeDirSelector.$isPickerExpanded
+        wallpaperManager.$isPickerExpanded
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
+        wallpaperManager.$customOptions
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
     }
@@ -161,14 +159,8 @@ class NotchViewModel: ObservableObject {
             .store(in: &cancellables)
     }
 
-    /// Whether we're in chat mode (sticky behavior)
-    private var isInChatMode: Bool {
-        if case .chat = contentType { return true }
-        return false
-    }
-
-    /// The chat session we're viewing (persists across close/open)
-    private var currentChatSession: SessionState?
+    /// Last non-menu primary tab so closing settings returns cleanly to it
+    private var lastPrimaryContentType: NotchContentType = .todos
 
     private func handleMouseMove(_ location: CGPoint) {
         let inNotch = geometry.isPointInNotch(location)
@@ -250,11 +242,6 @@ class NotchViewModel: ObservableObject {
                 notchClose()
                 // Re-post the click so it reaches the window/app behind us
                 repostClickAt(location)
-            } else if geometry.notchScreenRect.contains(location) {
-                // Clicking notch while opened - only close if NOT in chat/todos interactive header
-                if !isInChatMode && contentType != .todos {
-                    // Let header tab buttons handle clicks cleanly
-                }
             }
         case .closed, .popping:
             if geometry.isPointInNotch(location) {
@@ -300,21 +287,13 @@ class NotchViewModel: ObservableObject {
         openReason = reason
         status = .opened
 
-        if reason == .notification {
-            currentChatSession = nil
-            contentType = .instances
-            return
-        }
-
-        // Default to Todos when user clicks or hovers the top notch
-        if contentType == .menu || isInChatMode {
-            currentChatSession = nil
+        // Default to Todos if opening from settings menu
+        if contentType == .menu {
             contentType = .todos
         }
     }
 
     func notchClose() {
-        currentChatSession = nil
         status = .closed
         contentType = .todos
     }
@@ -330,34 +309,30 @@ class NotchViewModel: ObservableObject {
     }
 
     func toggleMenu() {
-        contentType = contentType == .menu ? .todos : .menu
-    }
-
-    func showInstances() {
-        currentChatSession = nil
-        contentType = .instances
+        if contentType == .menu {
+            contentType = lastPrimaryContentType
+        } else {
+            if contentType == .todos || contentType == .diary {
+                lastPrimaryContentType = contentType
+            }
+            contentType = .menu
+        }
     }
 
     func showTodos() {
-        currentChatSession = nil
+        lastPrimaryContentType = .todos
         contentType = .todos
         if status != .opened {
             notchOpen(reason: .click)
         }
     }
 
-    func showChat(for session: SessionState) {
-        // Avoid unnecessary updates if already showing this chat
-        if case .chat(let current) = contentType, current.sessionId == session.sessionId {
-            return
+    func showDiary() {
+        lastPrimaryContentType = .diary
+        contentType = .diary
+        if status != .opened {
+            notchOpen(reason: .click)
         }
-        contentType = .chat(session)
-    }
-
-    /// Go back to instances list and clear saved chat state
-    func exitChat() {
-        currentChatSession = nil
-        contentType = .instances
     }
 
     /// Perform boot animation: expand briefly then collapse

@@ -716,10 +716,10 @@ struct TodosView: View {
                 .padding(.vertical, 5)
                 .background(
                     Capsule()
-                        .fill(Color(red: 0.11, green: 0.12, blue: 0.14).opacity(0.95))
+                        .fill(TerminalColors.catMidnightDeep.opacity(0.95))
                         .overlay(
                             Capsule()
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.7)
+                                .strokeBorder(TerminalColors.catCardBorder, lineWidth: 0.75)
                         )
                 )
                 .shadow(color: .black.opacity(0.45), radius: 8, y: 3)
@@ -869,19 +869,19 @@ struct TodosView: View {
             RoundedRectangle(cornerRadius: 11)
                 .fill(
                     isDraggingThisSection
-                        ? BlueInsertionLine.accentBlue.opacity(0.05)
-                        : (headerBanner != nil ? Color.white.opacity(0.065) : Color.white.opacity(0.024))
+                        ? BlueInsertionLine.accentBlue.opacity(0.12)
+                        : (headerBanner != nil ? TerminalColors.catCardHover : TerminalColors.catCardGlass)
                 )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 11)
                 .strokeBorder(
                     isDraggingThisSection
-                        ? BlueInsertionLine.accentBlue.opacity(0.45)
-                        : (headerBanner != nil ? TerminalColors.amber.opacity(0.65) : Color.white.opacity(0.06)),
+                        ? BlueInsertionLine.accentBlue.opacity(0.65)
+                        : (headerBanner != nil ? TerminalColors.amber.opacity(0.75) : TerminalColors.catCardBorder),
                     style: isDraggingThisSection
                         ? StrokeStyle(lineWidth: 1.0, dash: [4, 3])
-                        : StrokeStyle(lineWidth: headerBanner != nil ? 1.0 : 0.7)
+                        : StrokeStyle(lineWidth: headerBanner != nil ? 1.0 : 0.75)
                 )
         )
         .opacity(isDraggingThisSection ? 0.34 : 1.0)
@@ -937,10 +937,10 @@ struct TodosView: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
-        .background(Color.white.opacity(0.065))
+        .background(TerminalColors.catCardGlassStrong)
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.7)
+                .strokeBorder(TerminalColors.catCardBorderFocused, lineWidth: 0.75)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .padding(.horizontal, 4)
@@ -1584,10 +1584,10 @@ struct TodosView: View {
             }
         }
         .padding(8)
-        .background(Color.white.opacity(0.042))
+        .background(TerminalColors.catCardGlassStrong)
         .overlay(
             RoundedRectangle(cornerRadius: 11)
-                .strokeBorder(Color.white.opacity(draftSteps.isEmpty ? 0.06 : 0.13), lineWidth: 0.75)
+                .strokeBorder(draftSteps.isEmpty ? TerminalColors.catCardBorder : TerminalColors.catCardBorderFocused, lineWidth: 0.8)
         )
         .clipShape(RoundedRectangle(cornerRadius: 11))
     }
@@ -2063,7 +2063,15 @@ struct TodosView: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(TerminalColors.catCardGlassSubtle)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .strokeBorder(TerminalColors.catCardBorder.opacity(0.7), lineWidth: 0.65)
+            )
 
             SmoothAccordion(isExpanded: isCompletedOpen) {
                 VStack(spacing: 3) {
@@ -2102,14 +2110,25 @@ struct TodosView: View {
     // MARK: - Empty State
 
     private var emptyState: some View {
-        VStack(spacing: 6) {
-            Text("当前暂无待办 ✨")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundColor(.white.opacity(0.5))
+        VStack(spacing: 8) {
+            StarCatIcon(size: 30)
+            Text("猫猫还没收到新待办 🐾")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(TerminalColors.catStarlight.opacity(0.86))
             Text("上方输入创建任务 · 点「+」默认缩进添加下级 · 回车连加同级任务")
                 .font(.system(size: 11))
-                .foregroundColor(.white.opacity(0.3))
+                .foregroundColor(TerminalColors.catStarlight.opacity(0.55))
         }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(TerminalColors.catCardGlass)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(TerminalColors.catCardBorder, lineWidth: 0.75)
+        )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
@@ -2366,6 +2385,8 @@ private final class TodoKeyboardUndoCoordinator {
                   !mods.contains(.control) else { return event }
 
             if let tv = NSApp.keyWindow?.firstResponder as? NSTextView {
+                // Never steal Cmd+Z / Shift+Cmd+Z from the Diary multiline editor
+                if tv is DiaryNSTextView { return event }
                 if tv.hasMarkedText() { return event }
                 let isRedo = mods.contains(.shift)
                 let textCanHandle = isRedo

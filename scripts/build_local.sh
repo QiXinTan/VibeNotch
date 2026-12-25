@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "==> Building VibeNotch (Multi-Harness Fork of farouqaldori/vibe-notch)..."
+echo "==> Building VibeNotch (Personal Notebook: My Todos + Daily Diary)..."
 swift build -c release
 
 BUILD_DIR="$ROOT_DIR/.build/release"
@@ -19,8 +19,12 @@ RES_DIR="$CONTENTS/Resources"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 cp "$BUILD_DIR/VibeNotch" "$MACOS_DIR/VibeNotch"
-cp "$ROOT_DIR/ClaudeIsland/Resources/claude-island-state.py" "$RES_DIR/claude-island-state.py"
-chmod +x "$RES_DIR/claude-island-state.py"
+
+# Bundle built-in Star-Cat replaceable wallpapers
+if [ -d "$ROOT_DIR/ClaudeIsland/Resources/Wallpapers" ]; then
+  mkdir -p "$RES_DIR/Wallpapers"
+  cp -R "$ROOT_DIR/ClaudeIsland/Resources/Wallpapers/." "$RES_DIR/Wallpapers/"
+fi
 
 # Build AppIcon.icns from upstream AppIcon.appiconset PNGs if present
 APPICON_SRC="$ROOT_DIR/ClaudeIsland/Assets.xcassets/AppIcon.appiconset"
@@ -92,6 +96,6 @@ xattr -dr com.apple.quarantine "$HOME/Applications/VibeNotch.app" 2>/dev/null ||
 [ -x "$LSREGISTER" ] && "$LSREGISTER" -f "$HOME/Applications/VibeNotch.app" >/dev/null 2>&1 || true
 
 echo ""
-echo "✅ VibeNotch (Multi-Harness: AGY + Codex + CC + My Todos) built & installed!"
+echo "✅ VibeNotch (My Todos + Daily Diary) built & installed!"
 echo "   App:    $HOME/Applications/VibeNotch.app"
 echo "   Launch: open \"$HOME/Applications/VibeNotch.app\""

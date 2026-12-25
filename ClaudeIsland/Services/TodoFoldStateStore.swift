@@ -38,21 +38,10 @@ final class TodoFoldStateStore: ObservableObject {
         didSet { saveStringSet(openSubtaskNoteIds, forKey: openSubtaskNotesKey) }
     }
 
-    /// Remembered default AI harness for top quick-add bar (`nil` = "自己").
+    /// Remembered default AI location tag for top quick-add bar (`nil` = "自己").
     @Published var preferredDraftHarness: AgentHarness? {
         didSet {
             defaults.set(preferredDraftHarness?.rawValue ?? Self.selfHarnessSentinel, forKey: preferredDraftHarnessKey)
-        }
-    }
-
-    /// Remembered top AI harness filter on the AI instances tab (`nil` = "全部").
-    @Published var preferredInstancesHarnessFilter: AgentHarness? {
-        didSet {
-            if let raw = preferredInstancesHarnessFilter?.rawValue {
-                defaults.set(raw, forKey: preferredInstancesHarnessKey)
-            } else {
-                defaults.removeObject(forKey: preferredInstancesHarnessKey)
-            }
         }
     }
 
@@ -69,7 +58,6 @@ final class TodoFoldStateStore: ObservableObject {
     private let openSubtaskNotesKey: String
     private let noteHeightsKey: String
     private let preferredDraftHarnessKey: String
-    private let preferredInstancesHarnessKey: String
 
     init(defaults: UserDefaults = .standard, keyPrefix: String = "vibenotch.ui.") {
         self.defaults = defaults
@@ -81,7 +69,6 @@ final class TodoFoldStateStore: ObservableObject {
         let openSubKey = keyPrefix + "openSubtaskNoteIds"
         let heightsKey = keyPrefix + "noteHeights"
         let draftHarnessKey = keyPrefix + "preferredDraftHarness"
-        let instancesHarnessKey = keyPrefix + "preferredInstancesHarnessFilter"
 
         self.collapsedProjectsKey = cProjKey
         self.collapsedTodosKey = cTodoKey
@@ -91,7 +78,6 @@ final class TodoFoldStateStore: ObservableObject {
         self.openSubtaskNotesKey = openSubKey
         self.noteHeightsKey = heightsKey
         self.preferredDraftHarnessKey = draftHarnessKey
-        self.preferredInstancesHarnessKey = instancesHarnessKey
 
         self.collapsedProjectKeys = Set(defaults.stringArray(forKey: cProjKey) ?? [])
         self.collapsedTodoIds = Set(defaults.stringArray(forKey: cTodoKey) ?? [])
@@ -109,12 +95,6 @@ final class TodoFoldStateStore: ObservableObject {
             }
         } else {
             self.preferredDraftHarness = .claudeCode
-        }
-
-        if let savedInstancesRaw = defaults.string(forKey: instancesHarnessKey) {
-            self.preferredInstancesHarnessFilter = AgentHarness(rawValue: savedInstancesRaw)
-        } else {
-            self.preferredInstancesHarnessFilter = nil
         }
     }
 

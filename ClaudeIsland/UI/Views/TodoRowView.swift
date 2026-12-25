@@ -20,9 +20,9 @@ enum CardDropEdge: Equatable {
     case bottom
 }
 
-/// Crisp Codex-style electric-blue insertion indicator line (zero layout height; overlay-only).
+/// Crisp Star-Cat lavender-sky insertion indicator line (zero layout height; overlay-only).
 struct BlueInsertionLine: View {
-    static let accentBlue = Color(red: 0.24, green: 0.58, blue: 1.0)
+    static let accentBlue = TerminalColors.catLavender
 
     var leadingInset: CGFloat = 6
     var trailingInset: CGFloat = 6
@@ -276,14 +276,14 @@ struct ExpandableNoteBox: View {
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 7)
-                .fill(Color.white.opacity(isFocused ? 0.068 : 0.038))
+                .fill(isFocused ? TerminalColors.catCardGlassStrong : TerminalColors.catCardGlassSubtle)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 7)
                 .strokeBorder(
                     isFocused
-                        ? TerminalColors.amber.opacity(0.42)
-                        : (hasContent ? TerminalColors.amber.opacity(0.16) : Color.white.opacity(0.09)),
+                        ? TerminalColors.catLavender.opacity(0.55)
+                        : (hasContent ? TerminalColors.amber.opacity(0.28) : TerminalColors.catCardBorder),
                     lineWidth: 0.75
                 )
         )
@@ -778,19 +778,19 @@ struct TodoRow: View {
     }
 
     private var rowFillColor: Color {
-        if dropHighlight != nil { return TerminalColors.amber.opacity(0.10) }
-        if isDraggingCard { return BlueInsertionLine.accentBlue.opacity(0.05) }
-        if isExpanded || isTopicNotesOpen { return Color.white.opacity(0.062) }
-        if !item.subtasks.isEmpty { return Color.white.opacity(0.038) }
-        return isHovered ? Color.white.opacity(0.05) : Color.white.opacity(0.016)
+        if dropHighlight != nil { return TerminalColors.amber.opacity(0.16) }
+        if isDraggingCard { return BlueInsertionLine.accentBlue.opacity(0.12) }
+        if isExpanded || isTopicNotesOpen { return TerminalColors.catCardHover }
+        if !item.subtasks.isEmpty { return TerminalColors.catCardGlass }
+        return isHovered ? TerminalColors.catCardHover : TerminalColors.catCardGlassSubtle
     }
 
     private var rowBorderColor: Color {
         if dropHighlight != nil { return TerminalColors.amber.opacity(0.82) }
-        if isDraggingCard { return BlueInsertionLine.accentBlue.opacity(0.45) }
-        if isExpanded || isTopicNotesOpen { return Color.white.opacity(0.15) }
-        if !item.subtasks.isEmpty { return Color.white.opacity(0.09) }
-        return isHovered ? Color.white.opacity(0.09) : Color.white.opacity(0.04)
+        if isDraggingCard { return BlueInsertionLine.accentBlue.opacity(0.55) }
+        if isExpanded || isTopicNotesOpen { return TerminalColors.catCardBorderFocused }
+        if !item.subtasks.isEmpty { return TerminalColors.catCardBorder }
+        return isHovered ? TerminalColors.catCardBorder : TerminalColors.catCardBorder.opacity(0.55)
     }
 
     // MARK: - Internal Task Drag Engine (Codex-Style Stationary Ghost + Blue Insertion Line)

@@ -19,7 +19,6 @@ let package = Package(
                 "Resources"
             ],
             linkerSettings: [
-                .linkedLibrary("sqlite3"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Carbon"),

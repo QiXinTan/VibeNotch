@@ -17,12 +17,14 @@ private let cornerRadiusInsets = (
 
 struct NotchView: View {
     @ObservedObject var viewModel: NotchViewModel
-    @StateObject private var sessionMonitor = ClaudeSessionMonitor()
     @ObservedObject private var updateManager = UpdateManager.shared
     @ObservedObject private var todoStore = TodoStore.shared
+    @ObservedObject private var diaryStore = DiaryStore.shared
     @ObservedObject private var floatingWindow = FloatingTodoWindowController.shared
+    @ObservedObject private var wallpaperManager = ThemeWallpaperManager.shared
     @State private var isVisible: Bool = false
     @State private var isHovering: Bool = false
+    @State private var showQuickWallpaperDrawer: Bool = false
     @State private var hideWork: DispatchWorkItem?
 
     // MARK: - Sizing
@@ -88,18 +90,29 @@ struct NotchView: View {
                     )
                     .padding([.horizontal, .bottom], viewModel.status == .opened ? 12 : 0)
                     .background {
-                        currentNotchShape
-                            .fill(.black)
-                            .overlay(alignment: .top) {
-                                Rectangle()
+                        ZStack {
+                            if viewModel.status == .opened {
+                                ThemeWallpaperBackdrop(manager: wallpaperManager)
+                                    .clipShape(currentNotchShape)
+                                    .overlay {
+                                        currentNotchShape
+                                            .stroke(TerminalColors.catLavender.opacity(0.24), lineWidth: 0.8)
+                                    }
+                            } else {
+                                currentNotchShape
                                     .fill(.black)
-                                    .frame(height: 1)
-                                    .padding(.horizontal, topCornerRadius)
                             }
-                            .shadow(
-                                color: (viewModel.status == .opened || isHovering) ? .black.opacity(0.7) : .clear,
-                                radius: 6
-                            )
+                        }
+                        .overlay(alignment: .top) {
+                            Rectangle()
+                                .fill(viewModel.status == .opened ? TerminalColors.catMidnightDeep : .black)
+                                .frame(height: 1)
+                                .padding(.horizontal, topCornerRadius)
+                        }
+                        .shadow(
+                            color: (viewModel.status == .opened || isHovering) ? .black.opacity(0.75) : .clear,
+                            radius: 8
+                        )
                     }
                     .frame(
                         maxWidth: viewModel.status == .opened ? notchSize.width : nil,
@@ -125,7 +138,6 @@ struct NotchView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .preferredColorScheme(.dark)
         .onAppear {
-            sessionMonitor.startMonitoring()
             // On non-notched devices (or if already opened before appear), ensure view is visible
             if !viewModel.hasPhysicalNotch || viewModel.status != .closed {
                 isVisible = true
@@ -134,9 +146,6 @@ struct NotchView: View {
         }
         .onChange(of: viewModel.status) { oldStatus, newStatus in
             handleStatusChange(from: oldStatus, to: newStatus)
-            syncPowerState()
-        }
-        .onChange(of: viewModel.contentType) { _, _ in
             syncPowerState()
         }
     }
@@ -152,16 +161,26 @@ struct NotchView: View {
 
             // Main content only when opened
             if viewModel.status == .opened {
-                contentView
-                    .frame(width: notchSize.width - 24) // Fixed width to prevent reflow
-                    .transition(
-                        .asymmetric(
-                            insertion: .scale(scale: 0.88, anchor: .top)
-                                .combined(with: .opacity)
-                                .animation(.spring(response: 0.32, dampingFraction: 0.86)),
-                            removal: .opacity.animation(.easeOut(duration: 0.14))
-                        )
+                VStack(spacing: 0) {
+                    if showQuickWallpaperDrawer && viewModel.contentType != .menu {
+                        WallpaperSwitcherPanel(manager: wallpaperManager)
+                            .padding(.horizontal, 10)
+                            .padding(.top, 4)
+                            .padding(.bottom, 6)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
+                    contentView
+                }
+                .frame(width: notchSize.width - 24) // Fixed width to prevent reflow
+                .transition(
+                    .asymmetric(
+                        insertion: .scale(scale: 0.88, anchor: .top)
+                            .combined(with: .opacity)
+                            .animation(.spring(response: 0.32, dampingFraction: 0.86)),
+                        removal: .opacity.animation(.easeOut(duration: 0.14))
                     )
+                )
             }
         }
     }
@@ -187,14 +206,15 @@ struct NotchView: View {
 
     @ViewBuilder
     private var openedHeaderContent: some View {
-        HStack(spacing: 8) {
-            // Calm static mascot icon
-            ClaudeCrabIcon(size: 14, animateLegs: false)
+        HStack(spacing: 7) {
+            // Adorable heterochromia Star-Cat mascot emblem
+            StarCatIcon(size: 16)
                 .padding(.leading, 8)
 
-            // Segmented Switcher: 我的待办 (Primary Default) vs AI 状态
+            // Segmented Switcher: 我的待办 / 日记
             HStack(spacing: 4) {
                 headerTabPill(
+                    icon: "pawprint.fill",
                     title: "我的待办",
                     badgeText: todoStore.pendingCount > 0 ? "\(todoStore.pendingCount)" : nil,
                     badgeColor: TerminalColors.amber,
@@ -206,19 +226,41 @@ struct NotchView: View {
                 }
 
                 headerTabPill(
-                    title: "AI 状态",
-                    badgeText: nil,
-                    badgeColor: .white.opacity(0.45),
-                    isActive: viewModel.contentType == .instances
+                    icon: "sparkles",
+                    title: "日记",
+                    badgeText: diaryStore.hasEntryForToday ? "✓" : nil,
+                    badgeColor: TerminalColors.green,
+                    isActive: viewModel.contentType == .diary
                 ) {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        viewModel.showInstances()
+                        viewModel.showDiary()
                     }
                 }
             }
-            .padding(.leading, 4)
+            .padding(.leading, 3)
 
             Spacer()
+
+            // Quick Cat Wallpaper Switcher toggle
+            if viewModel.contentType != .menu {
+                Button {
+                    TaskHaptics.toggleFold()
+                    wallpaperManager.reloadCustomWallpapers()
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
+                        showQuickWallpaperDrawer.toggle()
+                    }
+                } label: {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(showQuickWallpaperDrawer ? TerminalColors.catLavender : .white.opacity(0.55))
+                        .frame(width: 22, height: 22)
+                        .background(showQuickWallpaperDrawer ? TerminalColors.catLavender.opacity(0.18) : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("快速切换猫猫背景 / 调整文字遮罩")
+            }
 
             // Detachable Desktop Floating Window toggle
             Button {
@@ -226,15 +268,17 @@ struct NotchView: View {
                 if floatingWindow.isVisible {
                     floatingWindow.hide()
                 } else {
+                    let targetTab: FloatingWindowTab = (viewModel.contentType == .diary) ? .diary : .todos
+                    showQuickWallpaperDrawer = false
                     viewModel.notchClose()
-                    floatingWindow.show(activate: true)
+                    floatingWindow.show(activate: true, tab: targetTab)
                 }
             } label: {
                 Image(systemName: floatingWindow.isVisible ? "macwindow.on.rectangle" : "macwindow")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(floatingWindow.isVisible ? TerminalColors.amber : .white.opacity(0.42))
+                    .foregroundColor(floatingWindow.isVisible ? TerminalColors.catLavender : .white.opacity(0.50))
                     .frame(width: 22, height: 22)
-                    .background(floatingWindow.isVisible ? TerminalColors.amber.opacity(0.14) : Color.clear)
+                    .background(floatingWindow.isVisible ? TerminalColors.catLavender.opacity(0.16) : Color.clear)
                     .clipShape(RoundedRectangle(cornerRadius: 5))
                     .contentShape(Rectangle())
             }
@@ -243,11 +287,12 @@ struct NotchView: View {
 
             // Collapse notch button
             Button {
+                showQuickWallpaperDrawer = false
                 viewModel.notchClose()
             } label: {
                 Image(systemName: "chevron.up")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.35))
+                    .foregroundColor(.white.opacity(0.42))
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
             }
@@ -257,6 +302,7 @@ struct NotchView: View {
             // Menu toggle
             Button {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                    showQuickWallpaperDrawer = false
                     viewModel.toggleMenu()
                     if viewModel.contentType == .menu {
                         updateManager.markUpdateSeen()
@@ -266,7 +312,7 @@ struct NotchView: View {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: viewModel.contentType == .menu ? "xmark" : "line.3.horizontal")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(.white.opacity(0.45))
+                        .foregroundColor(.white.opacity(0.55))
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
 
@@ -283,6 +329,7 @@ struct NotchView: View {
     }
 
     private func headerTabPill(
+        icon: String,
         title: String,
         badgeText: String?,
         badgeColor: Color,
@@ -291,18 +338,32 @@ struct NotchView: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(isActive ? TerminalColors.catMidnightDeep.opacity(0.82) : TerminalColors.catLavender.opacity(0.85))
                 Text(title)
                     .font(.system(size: 11, weight: isActive ? .semibold : .medium))
                 if let badgeText {
                     Text(badgeText)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(isActive ? .black.opacity(0.72) : badgeColor)
+                        .foregroundColor(isActive ? TerminalColors.catMidnightDeep.opacity(0.75) : badgeColor)
                 }
             }
-            .foregroundColor(isActive ? .black : .white.opacity(0.62))
-            .padding(.horizontal, 8)
+            .foregroundColor(isActive ? TerminalColors.catMidnightDeep : TerminalColors.catStarlight.opacity(0.78))
+            .padding(.horizontal, 8.5)
             .padding(.vertical, 3.5)
-            .background(isActive ? Color.white.opacity(0.92) : Color.white.opacity(0.08))
+            .background(
+                isActive
+                    ? Color(red: 0.92, green: 0.90, blue: 1.0)
+                    : TerminalColors.catCardGlassSubtle
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isActive ? TerminalColors.catLavender.opacity(0.5) : TerminalColors.catCardBorder,
+                        lineWidth: 0.65
+                    )
+            )
             .clipShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -314,25 +375,16 @@ struct NotchView: View {
     private var contentView: some View {
         Group {
             switch viewModel.contentType {
-            case .instances:
-                ClaudeInstancesView(
-                    sessionMonitor: sessionMonitor,
-                    viewModel: viewModel
-                )
             case .todos:
                 TodosView(
                     todoStore: todoStore
                 )
+            case .diary:
+                DiaryView(
+                    diaryStore: diaryStore
+                )
             case .menu:
                 NotchMenuView(viewModel: viewModel)
-            case .chat(let session):
-                ChatView(
-                    sessionId: session.sessionId,
-                    initialSession: session,
-                    sessionMonitor: sessionMonitor,
-                    viewModel: viewModel
-                )
-                .id(session.sessionId)
             }
         }
         .frame(width: notchSize.width - 24) // Fixed width to prevent text reflow
@@ -342,14 +394,7 @@ struct NotchView: View {
 
     private func syncPowerState() {
         let isOpened = (viewModel.status == .opened)
-        let showingAI: Bool
-        switch viewModel.contentType {
-        case .instances, .chat:
-            showingAI = true
-        case .todos, .menu:
-            showingAI = false
-        }
-        PowerSleepManager.shared.updateNotchState(opened: isOpened, showingAI: showingAI)
+        PowerSleepManager.shared.updateNotchState(opened: isOpened)
     }
 
     private func handleStatusChange(from oldStatus: NotchStatus, to newStatus: NotchStatus) {
@@ -359,6 +404,7 @@ struct NotchView: View {
         case .opened, .popping:
             isVisible = true
         case .closed:
+            showQuickWallpaperDrawer = false
             guard viewModel.hasPhysicalNotch else { return }
             let work = DispatchWorkItem {
                 if viewModel.status == .closed {

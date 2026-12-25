@@ -264,25 +264,6 @@ final class TodoStore: ObservableObject {
         return item
     }
 
-    func promoteFromSession(_ session: SessionState) {
-        let summaryText: String
-        if let pending = session.pendingToolName {
-            let detail = session.pendingToolInput.map { ": \($0)" } ?? ""
-            summaryText = "确认 \(pending)\(detail)"
-        } else if let msg = session.lastMessage, !msg.isEmpty {
-            summaryText = "跟进：\(String(msg.prefix(90)))"
-        } else {
-            summaryText = "跟进 \(session.displayTitle)"
-        }
-        _ = add(
-            rawTitle: summaryText,
-            defaultProject: session.projectName,
-            projectPath: session.cwd.isEmpty ? nil : session.cwd,
-            notes: "来自 \(session.harness.displayName) · \(session.displayTitle)",
-            sourceHarness: session.harness
-        )
-    }
-
     /// 最上面的卡片顶行即「标题」：只有标题本身完成时，整张标题卡片才进入「已完成」（内部主任务/小任务仅在卡片内打勾，绝不篡改标题或拆散归档！）
     func toggleCompleted(_ item: PersonalTodoItem) {
         guard let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
